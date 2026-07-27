@@ -1,6 +1,3 @@
-// ============================================================================
-// vulkan_backend.hpp — Production GPU Backend для uzaLEAT
-// ============================================================================
 #pragma once
 
 #ifdef UZALEAT_USE_VULKAN
@@ -127,6 +124,7 @@ private:
         bool free = true;
     };
     std::list<PoolEntry> buffer_pool_;
+    std::vector<PoolEntry*> free_list_;
     std::mutex pool_mutex_;
     VkDeviceSize pool_total_ = 0;
     VkDeviceSize pool_used_ = 0;
@@ -186,7 +184,5 @@ private:
     void ensure_batch_open();
 };
 
-} // namespace uzagpt
-
-// Глобальный указатель на Vulkan-бэкенд (сырой, владение у UzaLEATCore)
+}
 extern uzagpt::VulkanBackend* g_vk_global;

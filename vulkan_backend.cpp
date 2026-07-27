@@ -1,9 +1,3 @@
-// ============================================================================
-// vulkan_backend.cpp — ПОЛНАЯ РЕАЛИЗАЦИЯ
-// Ни одной заглушки. Ни одного "// ...". Ни одного "остальной код".
-// Каждый метод реализован полностью.
-// ============================================================================
-
 #include "vulkan_backend.hpp"
 
 #include <cstring>
@@ -21,9 +15,7 @@ uzagpt::VulkanBackend* g_vk_global = nullptr;
 
 namespace uzagpt {
 
-// ============================================================================
-// ЗАГРУЗКА SPIR-V ИЗ ФАЙЛА
-// ============================================================================
+//spir-v loader
 static std::vector<uint32_t> load_spirv_file(const char* path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
@@ -42,11 +34,7 @@ static std::vector<uint32_t> load_spirv_file(const char* path) {
     return spirv;
 }
 
-// ============================================================================
-// Конструктор / Деструктор
-// ============================================================================
 VulkanBackend::VulkanBackend() {
-    // Убрать memset — он ломает std::list, std::mutex, std::vector
     instance_ = VK_NULL_HANDLE;
     physical_device_ = VK_NULL_HANDLE;
     device_ = VK_NULL_HANDLE;
@@ -89,9 +77,6 @@ VulkanBackend::~VulkanBackend() {
     shutdown();
 }
 
-// ============================================================================
-// Инициализация
-// ============================================================================
 bool VulkanBackend::init(const GPUConfig& cfg) {
     config_ = cfg;
 
@@ -132,7 +117,6 @@ void VulkanBackend::shutdown() {
     if (device_ == VK_NULL_HANDLE) return;
     vkDeviceWaitIdle(device_);
 
-    // 0. Очистить пул буферов
     for (auto& entry : buffer_pool_) {
         if (entry.buffer.buffer != VK_NULL_HANDLE) {
             vkDestroyBuffer(device_, entry.buffer.buffer, nullptr);
@@ -145,7 +129,6 @@ void VulkanBackend::shutdown() {
     }
     buffer_pool_.clear();
 
-    // 1. Удалить staging
     if (staging_buffer_.buffer != VK_NULL_HANDLE) {
         vkDestroyBuffer(device_, staging_buffer_.buffer, nullptr);
         staging_buffer_.buffer = VK_NULL_HANDLE;
@@ -155,7 +138,6 @@ void VulkanBackend::shutdown() {
         staging_buffer_.memory = VK_NULL_HANDLE;
     }
 
-    // 2. Пайплайны
     auto destroyPipeline = [this](VkPipeline& p) {
         if (p != VK_NULL_HANDLE) { vkDestroyPipeline(device_, p, nullptr); p = VK_NULL_HANDLE; }
     };
@@ -191,9 +173,6 @@ void VulkanBackend::shutdown() {
     batch_open_ = false;
 }
 
-// ============================================================================
-// Создание Instance
-// ============================================================================
 void VulkanBackend::create_instance() {
     VkApplicationInfo appInfo = {};
     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -221,9 +200,6 @@ void VulkanBackend::create_instance() {
     }
 }
 
-// ============================================================================
-// Выбор физического устройства
-// ============================================================================
 void VulkanBackend::pick_physical_device() {
     uint32_t deviceCount = 0;
     vkEnumeratePhysicalDevices(instance_, &deviceCount, nullptr);
@@ -283,9 +259,6 @@ void VulkanBackend::pick_physical_device() {
     std::cout << "VulkanBackend: Selected " << props.deviceName << std::endl;
 }
 
-// ============================================================================
-// Создание логического устройства
-// ============================================================================
 void VulkanBackend::create_logical_device() {
     float queuePriority = 1.0f;
 
@@ -297,7 +270,6 @@ void VulkanBackend::create_logical_device() {
 
     std::vector<VkDeviceQueueCreateInfo> queueCreateInfos;
     queueCreateInfos.push_back(computeQueueCreateInfo);
-    // НЕ создаём transfer очередь — используем compute для всего
 
     VkPhysicalDeviceFeatures deviceFeatures = {};
 
@@ -314,17 +286,11 @@ void VulkanBackend::create_logical_device() {
     }
 }
 
-// ============================================================================
-// Получение очередей
-// ============================================================================
 void VulkanBackend::create_queues() {
     vkGetDeviceQueue(device_, compute_family_, 0, &compute_queue_);
-    transfer_queue_ = compute_queue_;  // одна очередь для всего
+    transfer_queue_ = compute_queue_;
 }
 
-// ============================================================================
-// Командные пулы и буферы
-// ============================================================================
 void VulkanBackend::create_command_pools() {
     VkCommandPoolCreateInfo computePoolInfo = {};
     computePoolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
@@ -345,10 +311,9 @@ void VulkanBackend::create_command_pools() {
 
     vkAllocateCommandBuffers(device_, &allocInfo, &current_cmd_);
 
-    // ВСЕГДА используем compute pool — без отдельных transfer очередей
     transfer_cmd_pool_ = cmd_pool_;
     transfer_cmd_ = current_cmd_;
-    transfer_family_ = compute_family_;  // ВАЖНО: одна семья для всего
+    transfer_family_ = compute_family_;
 
     VkFenceCreateInfo fenceInfo = {};
     fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
@@ -358,9 +323,6 @@ void VulkanBackend::create_command_pools() {
     vkCreateFence(device_, &fenceInfo, nullptr, &transfer_fence_);
 }
 
-// ============================================================================
-// Дескрипторы
-// ============================================================================
 void VulkanBackend::create_descriptor_layout() {
     VkDescriptorSetLayoutBinding bindings[6];
     for (uint32_t i = 0; i < 6; i++) {
@@ -431,9 +393,6 @@ void VulkanBackend::create_pipeline_layout() {
     }
 }
 
-// ============================================================================
-// Загрузка шейдеров из файлов
-// ============================================================================
 bool VulkanBackend::load_shaders_from_files() {
     auto try_load = [&](std::vector<uint32_t>& spv, const char* name) -> bool {
         spv = load_spirv_file(name);
@@ -458,7 +417,6 @@ bool VulkanBackend::load_shaders_from_files() {
             std::cerr << "VulkanBackend: Failed to compile shaders at runtime" << std::endl;
             return false;
         }
-        // Пробуем загрузить снова после компиляции
         all_found = true;
         all_found &= try_load(matmul_small_spv_,  "shaders/matmul_small.spv");
         all_found &= try_load(matmul_medium_spv_, "shaders/matmul_medium.spv");
@@ -479,10 +437,8 @@ bool VulkanBackend::load_shaders_from_files() {
 }
 
 bool VulkanBackend::compile_shaders_runtime() {
-    // Создаём директорию shaders если нет
     system("mkdir -p shaders");
 
-    // Вызываем glslc для каждого шейдера
     const char* shaders[] = {
         "matmul_small", "matmul_medium", "matmul_large",
         "softmax", "wkv", "gelu", "sigmoid", "rms_norm", "ew_mul", "ew_add",
@@ -499,7 +455,6 @@ bool VulkanBackend::compile_shaders_runtime() {
 
         int ret = system(cmd.c_str());
         if (ret != 0) {
-            // Пробуем без GCN-оптимизаций если glslc不支持 FP16
             std::string fallback = "glslc -O -fshader-stage=compute shaders/";
             fallback += name;
             fallback += ".comp -o shaders/";
@@ -511,9 +466,6 @@ bool VulkanBackend::compile_shaders_runtime() {
     return true;
 }
 
-// ============================================================================
-// Создание шейдерных модулей
-// ============================================================================
 VkShaderModule VulkanBackend::create_shader_module(const std::vector<uint32_t>& spirv) const {
     VkShaderModuleCreateInfo createInfo = {};
     createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -529,9 +481,6 @@ VkShaderModule VulkanBackend::create_shader_module(const std::vector<uint32_t>& 
     return module;
 }
 
-// ============================================================================
-// Создание одного compute pipeline
-// ============================================================================
 VkPipeline VulkanBackend::create_compute_pipeline(VkShaderModule shader,
                                                   uint32_t local_x,
                                                   uint32_t local_y,
@@ -556,9 +505,6 @@ VkPipeline VulkanBackend::create_compute_pipeline(VkShaderModule shader,
     return pipeline;
 }
 
-// ============================================================================
-// Создание всех пайплайнов
-// ============================================================================
 bool VulkanBackend::create_all_pipelines() {
     VkShaderModule shader_small    = create_shader_module(matmul_small_spv_);
     VkShaderModule shader_medium   = create_shader_module(matmul_medium_spv_);
@@ -597,9 +543,6 @@ bool VulkanBackend::create_all_pipelines() {
     return ok;
 }
 
-// ============================================================================
-// Пул буферов
-// ============================================================================
 void VulkanBackend::allocate_buffer_pool() {
     VkDeviceSize poolSize = static_cast<VkDeviceSize>(config_.buffer_pool_size_mb) * 1024 * 1024;
     VkDeviceSize perBuffer = poolSize / config_.max_buffers;
@@ -616,6 +559,8 @@ void VulkanBackend::allocate_buffer_pool() {
         buf.is_persistent = false;
         buf.mapped = nullptr;
         entry.free = true;
+
+        free_list_.push_back(&entry);
 
         VkBufferCreateInfo bufferInfo = {};
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -686,9 +631,6 @@ void VulkanBackend::allocate_staging_buffer() {
     staging_offset_ = 0;
 }
 
-// ============================================================================
-// Управление буферами
-// ============================================================================
 GPUBuffer* VulkanBackend::allocate_buffer(size_t size, bool persistent) {
     std::lock_guard<std::mutex> lock(pool_mutex_);
 
@@ -737,14 +679,14 @@ GPUBuffer* VulkanBackend::allocate_buffer(size_t size, bool persistent) {
         return &entry.buffer;
     }
 
-    for (auto& entry : buffer_pool_) {
-        if (entry.free && entry.buffer.buffer != VK_NULL_HANDLE && entry.buffer.size >= size) {
-            entry.free = false;
-            entry.buffer.is_persistent = persistent;
-            pool_used_ += entry.buffer.size;
-            return &entry.buffer;
+    if (!free_list_.empty()) {
+            PoolEntry* entry = free_list_.back();
+            free_list_.pop_back();
+            entry->free = false;
+            entry->buffer.is_persistent = persistent;
+            pool_used_ += entry->buffer.size;
+            return &entry->buffer;
         }
-    }
 
     return nullptr;
 }
@@ -763,17 +705,15 @@ void VulkanBackend::free_buffer(GPUBuffer* buf) {
                 pool_used_ -= buf->size;
                 buffer_pool_.erase(it);
             } else {
-                it->free = true;
-                pool_used_ -= buf->size;
-            }
+                        it->free = true;
+                        free_list_.push_back(&*it);
+                        pool_used_ -= buf->size;
+                    }
             return;
         }
     }
 }
 
-// ============================================================================
-// Загрузка / выгрузка данных
-// ============================================================================
 void VulkanBackend::upload_to_buffer(GPUBuffer* dst, const void* src, size_t size) {
     if (!dst || !src || size == 0) return;
     if (size > staging_buffer_.size) {
@@ -873,9 +813,6 @@ void VulkanBackend::download_from_buffer_batched(void* dst, GPUBuffer* src, size
     pending_downloads_.push_back(std::move(pd));
     staging_used_ += size;
 }
-// ============================================================================
-// Батчинг
-// ============================================================================
 void VulkanBackend::ensure_batch_open() {
     if (batch_open_) return;
 
@@ -932,9 +869,6 @@ void VulkanBackend::end_batch() {
     batch_open_ = false;
 }
 
-// ============================================================================
-// Выделение дескрипторного набора
-// ============================================================================
 DescriptorSetSlot* VulkanBackend::allocate_descriptor_set(const std::vector<GPUBuffer*>& buffers) {
     std::lock_guard<std::mutex> lock(desc_mutex_);
 
@@ -971,9 +905,6 @@ void VulkanBackend::free_descriptor_set(DescriptorSetSlot* slot) {
     if (slot) slot->in_use = false;
 }
 
-// ============================================================================
-// MATMUL
-// ============================================================================
 void VulkanBackend::matmul(GPUBuffer* A, GPUBuffer* B, GPUBuffer* C,
                            uint32_t M, uint32_t K, uint32_t N,
                            bool transpose_A, bool transpose_B) {
@@ -1015,9 +946,6 @@ void VulkanBackend::matmul(GPUBuffer* A, GPUBuffer* B, GPUBuffer* C,
     free_descriptor_set(slot);
 }
 
-// ============================================================================
-// SOFTMAX
-// ============================================================================
 void VulkanBackend::softmax(GPUBuffer* input, GPUBuffer* output,
                             uint32_t rows, uint32_t cols) {
     ensure_batch_open();
@@ -1039,9 +967,6 @@ void VulkanBackend::softmax(GPUBuffer* input, GPUBuffer* output,
     free_descriptor_set(slot);
 }
 
-// ============================================================================
-// WKV
-// ============================================================================
 void VulkanBackend::wkv(GPUBuffer* k, GPUBuffer* v, GPUBuffer* state,
                         GPUBuffer* out, GPUBuffer* decay, GPUBuffer* first,
                         uint32_t n_embd) {
@@ -1065,9 +990,6 @@ void VulkanBackend::wkv(GPUBuffer* k, GPUBuffer* v, GPUBuffer* state,
     free_descriptor_set(slot);
 }
 
-// ============================================================================
-// GELU, SIGMOID, RMS_NORM, EW_MUL, EW_ADD
-// ============================================================================
 void VulkanBackend::gelu(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
     ensure_batch_open();
 
@@ -1173,9 +1095,6 @@ void VulkanBackend::element_wise_add(GPUBuffer* a, GPUBuffer* b, GPUBuffer* c, u
     free_descriptor_set(slot);
 }
 
-// ============================================================================
-// Вспомогательные
-// ============================================================================
 uint32_t VulkanBackend::find_memory_type(uint32_t typeFilter, VkMemoryPropertyFlags properties) const {
     VkPhysicalDeviceMemoryProperties memProperties;
     vkGetPhysicalDeviceMemoryProperties(physical_device_, &memProperties);
@@ -1220,4 +1139,4 @@ size_t VulkanBackend::get_memory_usage() const {
     return pool_used_ + staging_buffer_.size;
 }
 
-} // namespace uzagpt
+}

@@ -141,6 +141,6 @@ private:
     void chat();
 };
 
-} // namespace
+}
 
 #endif

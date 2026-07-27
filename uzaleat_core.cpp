@@ -21,9 +21,6 @@ std::atomic<bool> UzaLEATCore::interrupted_{false};
 
 namespace fs = std::filesystem;
 
-// -------------------------------------------------------------------
-// StreamingDataset implementation
-// -------------------------------------------------------------------
 StreamingDataset::StreamingDataset(const std::string& path, int shuffle_buffer)
     : shuffle_buffer_(shuffle_buffer), rng_(std::random_device{}()) {
     if (fs::is_directory(path)) {
@@ -169,7 +166,6 @@ bool StreamingDataset::next(std::pair<std::string, std::string>& example) {
             std::string in = extract_value(line, current_input_key_);
             std::string out = extract_value(line, current_output_key_);
             if (in.empty()) {
-                // fallback: попробовать "instruction" + "input"
                 in = extract_value(line, "instruction");
                 std::string inp = extract_value(line, "input");
                 if (!inp.empty()) {
@@ -229,9 +225,6 @@ void StreamingDataset::reset() {
     while (shuffle_pool_.size() < static_cast<size_t>(shuffle_buffer_) && fill_buffer()) {}
 }
 
-// -------------------------------------------------------------------
-// Tokenizer — UTF-8 aware BPE
-// -------------------------------------------------------------------
 Tokenizer::Tokenizer() {}
 
 std::vector<std::string> Tokenizer::get_pairs(const std::vector<std::string>& word) const {
@@ -244,7 +237,6 @@ std::vector<std::string> Tokenizer::bpe(const std::string& token) {
     auto it = cache_.find(token);
     if (it != cache_.end()) return it->second;
     std::vector<std::string> word;
-    // Разбиваем на UTF-8 символы, а не байты
     for (size_t i = 0; i < token.size(); ) {
         unsigned char c = token[i];
         int len = 1;
@@ -285,7 +277,6 @@ std::vector<std::string> Tokenizer::bpe(const std::string& token) {
 }
 
 void Tokenizer::train(const std::vector<std::string>& texts, int num_merges) {
-    // Собираем слова с UTF-8 aware разбивкой
     std::unordered_map<std::string, int> word_freq;
     for (const auto& text : texts) {
         std::string current_word;
@@ -310,7 +301,6 @@ void Tokenizer::train(const std::vector<std::string>& texts, int num_merges) {
         if (!current_word.empty()) word_freq[current_word]++;
     }
 
-    // Начальные символы — UTF-8 aware
     std::vector<std::pair<std::vector<std::string>, int>> word_symbols;
     for (const auto& [w, freq] : word_freq) {
         std::vector<std::string> symbols;
@@ -358,14 +348,12 @@ void Tokenizer::train(const std::vector<std::string>& texts, int num_merges) {
 
     encoder_.clear(); decoder_.clear();
     int idx = 0;
-    // 256 байтовых токенов как fallback
     for (int i = 0; i < 256; ++i) {
         std::string s(1, static_cast<char>(i));
         encoder_[s] = idx;
         decoder_[idx] = s;
         ++idx;
     }
-    // Добавляем все merge-результаты
     for (const auto& m : merges_) {
         std::string merged = m.first + m.second;
         if (encoder_.find(merged) == encoder_.end()) {
@@ -378,7 +366,6 @@ void Tokenizer::train(const std::vector<std::string>& texts, int num_merges) {
 
 std::vector<int> Tokenizer::encode(const std::string& text) {
     std::vector<int> tokens;
-    // Разбиваем на UTF-8 символы
     for (size_t i = 0; i < text.size(); ) {
         unsigned char c = text[i];
         int len = 1;
@@ -391,7 +378,6 @@ std::vector<int> Tokenizer::encode(const std::string& text) {
         if (it != encoder_.end()) {
             tokens.push_back(it->second);
         } else {
-            // Fallback: побайтово
             for (int j = 0; j < len; ++j) {
                 std::string byte(1, text[i+j]);
                 auto it2 = encoder_.find(byte);
@@ -400,7 +386,6 @@ std::vector<int> Tokenizer::encode(const std::string& text) {
         }
         i += len;
     }
-    // BPE слияние
     bool changed = true;
     while (changed && tokens.size() > 1) {
         changed = false;
@@ -463,9 +448,6 @@ void Tokenizer::load(const std::string& path) {
     }
 }
 
-// -------------------------------------------------------------------
-// UzaLEATCore
-// -------------------------------------------------------------------
 void UzaLEATCore::signal_handler(int) { interrupted_ = true; }
 
 UzaLEATCore::UzaLEATCore(const CoreConfig& config) : config_(config), model_so_{} {
@@ -487,12 +469,18 @@ UzaLEATCore::UzaLEATCore(const CoreConfig& config) : config_(config), model_so_{
 }
 
 UzaLEATCore::~UzaLEATCore() {
-    // Сначала выгружаем .so (статические данные плагина теряют доступ к GPU)
+    if (model_so_.handle) {
+        auto cleanup = (void (*)()) dlsym(model_so_.handle, "model_cleanup");
+        if (cleanup) {
+            cleanup();
+        }
+    }
+
     if (model_so_.handle) {
         dlclose(model_so_.handle);
         model_so_.handle = nullptr;
     }
-    // Потом выключаем Vulkan
+
     #ifdef UZALEAT_USE_VULKAN
         if (vulkan_) {
             vulkan_->shutdown();
@@ -549,7 +537,6 @@ bool UzaLEATCore::prepare_tokenizer() {
             std::cerr << "Failed to load tokenizer: " << e.what() << ", will train from data\n";
         }
     }
-    // Принудительно установить ключи из переменных окружения
     StreamingDataset sample_ds(config_.data_path, 0);
     const char* env_in = std::getenv("UZALEAT_INPUT_KEY");
     const char* env_out = std::getenv("UZALEAT_OUTPUT_KEY");
@@ -629,7 +616,6 @@ void UzaLEATCore::train() {
     size_t step = 0;
     double epoch_loss_sum = 0.0;
     int epoch_token_count = 0;
-    // FLETTOHM v2.4: макс 40 эпох
     int max_epochs = std::min(config_.epochs, 40);
     for (int epoch = 0; epoch < max_epochs; ++epoch) {
         dataset.reset();
@@ -649,8 +635,6 @@ void UzaLEATCore::train() {
             auto out_tok = tokenizer_.encode(ex.second);
             if (inp_tok.empty() || out_tok.empty()) continue;
 
-            // Next-token prediction: конкатенируем вопрос + ответ,
-            // inp = tokens[0..n-1], tgt = tokens[1..n]
             std::vector<int> full_tok;
             full_tok.reserve(inp_tok.size() + out_tok.size());
             full_tok.insert(full_tok.end(), inp_tok.begin(), inp_tok.end());
@@ -673,7 +657,7 @@ void UzaLEATCore::train() {
                 }
 
                 ++steps; ++step;
-                if (step_loss < 100.0f) {  // sanity check: reject huge loss spikes
+                if (step_loss < 100.0f) {
                     epoch_loss_sum += step_loss * seq_len;
                     epoch_token_count += seq_len;
                 }
@@ -687,7 +671,6 @@ void UzaLEATCore::train() {
                 else
                     len = program_.generate(inp_tok, gen, config_.max_tokens_sample, config_.temperature, config_.top_p);
                 std::string decoded = tokenizer_.decode(std::vector<int>(gen.begin(), gen.begin()+len));
-                // Clean up non-printable for display
                 std::string clean;
                 for (char c : decoded) {
                     if (c >= 32 && c < 127) clean += c;
@@ -709,7 +692,6 @@ void UzaLEATCore::train() {
                   << " | Tokens: " << epoch_token_count
                   << std::endl;
 
-        // Only save checkpoints every 10 epochs to reduce file clutter
         if ((epoch + 1) % 10 == 0 || epoch == config_.epochs - 1) {
             std::string ckpt = "checkpoint_epoch_" + std::to_string(epoch+1) + ".gguf";
             if (use_so) model_so_.save(ckpt.c_str());
@@ -721,7 +703,6 @@ void UzaLEATCore::train() {
     else program_.save(final_path);
     std::cout << "Training complete. Model saved to " << final_path << std::endl;
 
-    // Clean up checkpoint & temp files
     try {
         for (int e = 1; e <= max_epochs; ++e) {
             std::string ckpt = "checkpoint_epoch_" + std::to_string(e) + ".gguf";
@@ -732,13 +713,11 @@ void UzaLEATCore::train() {
             std::remove("final.gguf");
         if (std::ifstream("interrupted.gguf").good())
             std::remove("interrupted.gguf");
-        // Remove any stage_*.gguf files (except the final model)
         for (int i = 0; i < 100; ++i) {
             std::string stage = "stage_" + std::to_string(i) + ".gguf";
             if (std::ifstream(stage).good() && stage != final_path)
                 std::remove(stage.c_str());
         }
-        // Remove any .py files left over
         try {
             for (auto& entry : fs::directory_iterator(".")) {
                 if (entry.path().extension() == ".py")
@@ -747,7 +726,6 @@ void UzaLEATCore::train() {
         } catch (...) {}
     } catch (...) {}
 
-    // Очистить GPU-буферы плагина
     if (use_so && model_so_.handle) {
         auto cleanup = (void (*)()) dlsym(model_so_.handle, "model_cleanup");
         if (cleanup) cleanup();
@@ -760,7 +738,6 @@ void UzaLEATCore::chat() {
 
     if (use_so) {
         if (!load_model_so(config_.model_so_path)) return;
-        // Загружаем модель (токенизатор загрузится внутри model_load, если он там есть)
         model_so_.load(config_.model_path.c_str());
     } else if (use_gutr) {
         if (!load_plugin()) return;
@@ -770,13 +747,11 @@ void UzaLEATCore::chat() {
         return;
     }
 
-    // Пробуем загрузить токенизатор из .so модели, если он там встроен
     if (use_so && model_so_.get_tokenizer_size && model_so_.get_tokenizer_data) {
         size_t sz = model_so_.get_tokenizer_size();
         if (sz > 0) {
             std::vector<char> buf(sz);
             model_so_.get_tokenizer_data(buf.data(), sz);
-            // Сохраняем во временный файл и загружаем через существующий tokenizer_.load()
             std::string tmp_path = "_tok_cache.bin";
             std::ofstream tmp(tmp_path, std::ios::binary);
             tmp.write(buf.data(), sz);
@@ -786,7 +761,6 @@ void UzaLEATCore::chat() {
             std::cout << "Loaded tokenizer from model (vocab=" << tokenizer_.vocab_size() << ")" << std::endl;
         }
     }
-    // Пробуем загрузить токенизатор из отдельного файла
     if (!config_.tokenizer_path.empty() && std::ifstream(config_.tokenizer_path).good()) {
         try { tokenizer_.load(config_.tokenizer_path); }
         catch (const std::exception& e) {
@@ -794,13 +768,11 @@ void UzaLEATCore::chat() {
         }
     }
 
-    // Fallback: если токенизатор всё ещё не загрузился (или загрузился криво <=256 токенов),
-    // пробуем tokenizer.bin в текущей папке (создаётся при тренировке)
     if (tokenizer_.vocab_size() <= 256) {
         std::string fallback_path = "tokenizer.bin";
         if (std::ifstream(fallback_path).good()) {
             try {
-                tokenizer_ = Tokenizer();  // сброс
+                tokenizer_ = Tokenizer();
                 tokenizer_.load(fallback_path);
                 std::cout << "Loaded tokenizer from " << fallback_path
                           << " (vocab=" << tokenizer_.vocab_size() << ")" << std::endl;
@@ -810,7 +782,6 @@ void UzaLEATCore::chat() {
         }
     }
 
-    // Если токенизатор не загрузился — ошибка
     if (tokenizer_.vocab_size() == 0) {
         std::cerr << "Tokenizer not found. Provide --tokenizer or use a GGUF with embedded tokenizer.\n";
         return;
@@ -843,4 +814,4 @@ int UzaLEATCore::run() {
     return 0;
 }
 
-} // namespace
+}
