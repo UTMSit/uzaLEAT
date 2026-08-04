@@ -1,0 +1,34 @@
+#version 450
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer VIn { float v_in[]; };
+layout(set = 0, binding = 1) buffer IIn { float i_in[]; };
+layout(set = 0, binding = 2) buffer VOut { float v_out[]; };
+layout(set = 0, binding = 3) buffer SOut { float s_out[]; };
+
+layout(push_constant) uniform Push {
+    float v_rest;
+    float v_thresh;
+    float v_reset;
+    float g_leak;
+    uint n;
+} push;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= push.n) return;
+
+    float v = v_in[idx];
+    float i = i_in[idx];
+
+    v += push.g_leak * (push.v_rest - v) + i;
+
+    float spike = 0.0;
+    if (v > push.v_thresh) {
+        v = push.v_reset;
+        spike = 1.0;
+    }
+
+    v_out[idx] = v;
+    s_out[idx] = spike;
+}

@@ -18,7 +18,7 @@ struct GPUConfig {
     bool enable_fp16_math = true;
     bool enable_push_descriptors = false;
     uint32_t buffer_pool_size_mb = 512;
-    uint32_t max_buffers = 4096;
+    uint32_t max_buffers = 256;
     uint32_t staging_buffer_size_mb = 64;
 };
 

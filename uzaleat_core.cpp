@@ -11,14 +11,24 @@
 #include <filesystem>
 #include <csignal>
 #include <unordered_set>
+#include <cstdint>
 #ifdef UZALEAT_USE_VULKAN
 #include "vulkan_backend.hpp"
 #endif
 
 namespace uzaleat {
 
-std::atomic<bool> UzaLEATCore::interrupted_{false};
+#define COLOR_RESET   "\033[0m"
+#define COLOR_BOLD    "\033[1m"
+#define COLOR_RED     "\033[31m"
+#define COLOR_GREEN   "\033[32m"
+#define COLOR_YELLOW  "\033[33m"
+#define COLOR_BLUE    "\033[34m"
+#define COLOR_MAGENTA "\033[35m"
+#define COLOR_CYAN    "\033[36m"
+#define COLOR_WHITE   "\033[37m"
 
+std::atomic<bool> UzaLEATCore::interrupted_{false};
 namespace fs = std::filesystem;
 
 StreamingDataset::StreamingDataset(const std::string& path, int shuffle_buffer)
@@ -31,7 +41,7 @@ StreamingDataset::StreamingDataset(const std::string& path, int shuffle_buffer)
         files_.push_back(path);
     }
     if (files_.empty()) {
-        std::cerr << "No files found in " << path << std::endl;
+        std::cerr << COLOR_RED << "No files found in " << path << COLOR_RESET << std::endl;
         exit(1);
     }
     current_file_idx_ = 0;
@@ -40,19 +50,72 @@ StreamingDataset::StreamingDataset(const std::string& path, int shuffle_buffer)
 
 bool StreamingDataset::open_next_file() {
     if (current_file_.is_open()) current_file_.close();
+    parquet_rows_.clear();
+    parquet_row_idx_ = 0;
+    is_parquet_ = false;
+    line_buffer_.clear();
+    parse_offset_ = 0;
+
     while (current_file_idx_ < files_.size()) {
-        current_file_.open(files_[current_file_idx_]);
+        std::string filepath = files_[current_file_idx_];
+
+        if (filepath.size() >= 8 && filepath.substr(filepath.size() - 8) == ".parquet") {
+            std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "Streaming Parquet via external tool: " << filepath << "\n";
+
+            std::string cmd = "duckdb -c \"SELECT to_json(t) FROM read_parquet('" + filepath + "') t\" 2>&1";
+            FILE* pipe = popen(cmd.c_str(), "r");
+
+            if (!pipe) {
+                std::cout << COLOR_YELLOW << "[Core] duckdb not found, falling back to python3...\n" << COLOR_RESET;
+                cmd = "python3 -c \"import pandas as pd; import sys; df=pd.read_parquet(sys.argv[1]); df.to_json(sys.stdout, orient='records', lines=True, force_ascii=False)\" \"" + filepath + "\" 2>&1";
+                pipe = popen(cmd.c_str(), "r");
+            }
+
+            if (!pipe) {
+                std::cerr << COLOR_RED << "Failed to read Parquet. Install 'duckdb' or 'python3+pandas'.\n" << COLOR_RESET;
+                ++current_file_idx_;
+                continue;
+            }
+
+            char* line = nullptr;
+            size_t len = 0;
+            ssize_t read;
+            bool got_error = false;
+            while ((read = getline(&line, &len, pipe)) != -1) {
+                if (read > 0 && line[read-1] == '\n') line[read-1] = '\0';
+                std::string str_line(line);
+
+                if (str_line.find("Error") != std::string::npos || str_line.find("Traceback") != std::string::npos) {
+                    std::cerr << COLOR_RED << "[Parquet Tool] " << str_line << "\n" << COLOR_RESET;
+                    got_error = true;
+                    break;
+                }
+                if (!str_line.empty() && str_line.front() == '{') {
+                    parquet_rows_.push_back({str_line, ""});
+                }
+            }
+            if (line) free(line);
+            int status = pclose(pipe);
+
+            if (got_error || status != 0) {
+                parquet_rows_.clear();
+                ++current_file_idx_;
+                continue;
+            }
+
+            std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Parquet loaded " << parquet_rows_.size() << " rows.\n";
+            is_parquet_ = true;
+            ++current_file_idx_;
+            return true;
+        }
+
+        current_file_.open(filepath);
         if (current_file_.is_open()) {
             if (detect_keys_for_current_file()) {
                 ++current_file_idx_;
-                std::streampos pos = current_file_.tellg();
-                std::string first;
-                std::getline(current_file_, first);
-                if (!first.empty() && first.front() == '[') in_array_ = true;
-                current_file_.seekg(pos);
                 return true;
             } else {
-                std::cerr << "Warning: Could not detect keys in " << files_[current_file_idx_-1] << ", skipping.\n";
+                std::cerr << COLOR_YELLOW << "Warning: Could not detect keys in " << files_[current_file_idx_-1] << ", skipping.\n" << COLOR_RESET;
                 current_file_.close();
             }
         }
@@ -61,19 +124,78 @@ bool StreamingDataset::open_next_file() {
     return false;
 }
 
+std::string StreamingDataset::extract_next_json_object() {
+    while (true) {
+        if (parse_offset_ >= line_buffer_.size()) {
+            std::string new_line;
+            if (!std::getline(current_file_, new_line)) {
+                line_buffer_.clear();
+                parse_offset_ = 0;
+                return "";
+            }
+            line_buffer_ = new_line;
+            parse_offset_ = 0;
+        }
+
+        size_t start = line_buffer_.find('{', parse_offset_);
+        if (start == std::string::npos) {
+            line_buffer_.clear();
+            parse_offset_ = 0;
+            continue;
+        }
+
+        int depth = 1;
+        size_t pos = start + 1;
+        bool in_string = false;
+        char prev_char = '\0';
+
+        while (pos < line_buffer_.size() && depth > 0) {
+            char c = line_buffer_[pos];
+            if (c == '"' && prev_char != '\\') in_string = !in_string;
+            if (!in_string) {
+                if (c == '{') depth++;
+                else if (c == '}') depth--;
+            }
+            prev_char = c;
+            pos++;
+        }
+
+        if (depth == 0) {
+            std::string obj = line_buffer_.substr(start, pos - start);
+            parse_offset_ = pos;
+            return obj;
+        } else {
+            std::string new_line;
+            if (std::getline(current_file_, new_line)) {
+                line_buffer_ += "\n" + new_line;
+            } else {
+                line_buffer_.clear();
+                parse_offset_ = 0;
+                return "";
+            }
+        }
+    }
+}
+
 bool StreamingDataset::detect_keys_for_current_file() {
     if (!current_input_key_.empty() && !current_output_key_.empty()) return true;
 
     std::vector<std::string> sample;
-    std::string line;
     std::streampos start_pos = current_file_.tellg();
-    for (int i = 0; i < 1000 && std::getline(current_file_, line); ++i) {
-        if (line.empty() || line.front() == '[') continue;
-        if (line.front() != '{') continue;
-        sample.push_back(line);
+    line_buffer_.clear();
+    parse_offset_ = 0;
+
+    for (int i = 0; i < 10; ++i) {
+        std::string obj = extract_next_json_object();
+        if (obj.empty()) break;
+        sample.push_back(obj);
     }
+
     current_file_.clear();
     current_file_.seekg(start_pos);
+    line_buffer_.clear();
+    parse_offset_ = 0;
+
     if (sample.empty()) return false;
     std::tie(current_input_key_, current_output_key_) = detect_keys_from_sample(sample);
     return !current_input_key_.empty() && !current_output_key_.empty();
@@ -145,29 +267,32 @@ std::string StreamingDataset::extract_value(const std::string& json, const std::
 bool StreamingDataset::next(std::pair<std::string, std::string>& example) {
     std::lock_guard<std::mutex> lock(mutex_);
     while (true) {
+        if (is_parquet_) {
+            if (parquet_row_idx_ < parquet_rows_.size()) {
+                example = parquet_rows_[parquet_row_idx_++];
+                return true;
+            } else {
+                if (!open_next_file()) return false;
+                continue;
+            }
+        }
+
         if (shuffle_buffer_ > 0 && !shuffle_pool_.empty()) {
             example = shuffle_pool_.front();
             shuffle_pool_.pop();
             while (shuffle_pool_.size() < static_cast<size_t>(shuffle_buffer_) && fill_buffer()) {}
             return true;
         }
-        std::string line;
-        while (std::getline(current_file_, line)) {
-            if (line.empty()) continue;
-            if (in_array_) {
-                if (line == "[") continue;
-                if (line == "]") { in_array_ = false; continue; }
-                if (line.back() == ',') line.pop_back();
-            } else if (line.front() == '[') {
-                in_array_ = true;
-                continue;
-            }
-            if (line.front() != '{' || line.back() != '}') continue;
-            std::string in = extract_value(line, current_input_key_);
-            std::string out = extract_value(line, current_output_key_);
+
+        if (!current_file_.is_open() && !open_next_file()) return false;
+
+        std::string obj = extract_next_json_object();
+        while (!obj.empty()) {
+            std::string in = extract_value(obj, current_input_key_);
+            std::string out = extract_value(obj, current_output_key_);
             if (in.empty()) {
-                in = extract_value(line, "instruction");
-                std::string inp = extract_value(line, "input");
+                in = extract_value(obj, "instruction");
+                std::string inp = extract_value(obj, "input");
                 if (!inp.empty()) {
                     if (!in.empty()) in += " " + inp;
                     else in = inp;
@@ -177,34 +302,31 @@ bool StreamingDataset::next(std::pair<std::string, std::string>& example) {
                 example = {in, out};
                 return true;
             }
+            obj = extract_next_json_object();
         }
+
         if (!open_next_file()) return false;
     }
 }
 
 bool StreamingDataset::fill_buffer() {
     if (!current_file_.is_open() && !open_next_file()) return false;
-    std::string line;
     while (shuffle_pool_.size() < static_cast<size_t>(shuffle_buffer_)) {
-        if (!std::getline(current_file_, line)) {
+        std::string obj = extract_next_json_object();
+        if (obj.empty()) {
             if (!open_next_file()) break;
             continue;
         }
-        if (line.empty()) continue;
-        if (in_array_) {
-            if (line == "[") continue;
-            if (line == "]") { in_array_ = false; continue; }
-            if (line.back() == ',') line.pop_back();
-        } else if (line.front() == '[') {
-            in_array_ = true;
-            continue;
+        std::string in = extract_value(obj, current_input_key_);
+        std::string out = extract_value(obj, current_output_key_);
+        std::string inp = extract_value(obj, "input");
+        if (!inp.empty()) {
+            if (!in.empty()) in += " " + inp;
+            else in = inp;
         }
-        if (line.front() != '{' || line.back() != '}') continue;
-        std::string in = extract_value(line, current_input_key_);
-        std::string out = extract_value(line, current_output_key_);
-        if (in.empty()) {
-            in = extract_value(line, "instruction");
-            std::string inp = extract_value(line, "input");
+        if (!in.empty() && !out.empty()) {
+            in = extract_value(obj, "instruction");
+            std::string inp = extract_value(obj, "input");
             if (!inp.empty()) {
                 if (!in.empty()) in += " " + inp;
                 else in = inp;
@@ -316,8 +438,12 @@ void Tokenizer::train(const std::vector<std::string>& texts, int num_merges) {
         word_symbols.emplace_back(symbols, freq);
     }
 
+    std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "Training BPE tokenizer with " << num_merges << " merges on " << word_symbols.size() << " unique words...\n";
     merges_.clear();
     for (int merge = 0; merge < num_merges; ++merge) {
+        if (merge % 100 == 0) {
+            std::cout << "\r" << COLOR_YELLOW << "  Merge " << merge << "/" << num_merges << COLOR_RESET << std::flush;
+        }
         std::unordered_map<std::string, int> pair_freq;
         for (const auto& [syms, freq] : word_symbols) {
             if (syms.size() < 2) continue;
@@ -345,6 +471,7 @@ void Tokenizer::train(const std::vector<std::string>& texts, int num_merges) {
             syms = std::move(new_syms);
         }
     }
+    std::cout << "\n";
 
     encoder_.clear(); decoder_.clear();
     int idx = 0;
@@ -455,10 +582,10 @@ UzaLEATCore::UzaLEATCore(const CoreConfig& config) : config_(config), model_so_{
     #ifdef UZALEAT_USE_VULKAN
         if (config_.use_gpu) {
             uzagpt::GPUConfig gpu_cfg;
-            gpu_cfg.staging_buffer_size_mb = 512;
+            gpu_cfg.staging_buffer_size_mb = 2048;
             vulkan_ = std::make_unique<uzagpt::VulkanBackend>();
             if (!vulkan_->init(gpu_cfg)) {
-                std::cerr << "Vulkan init failed, falling back to CPU\n";
+                std::cerr << COLOR_RED << "Vulkan init failed, falling back to CPU\n" << COLOR_RESET;
                 vulkan_.reset();
                 config_.use_gpu = false;
             } else {
@@ -471,29 +598,18 @@ UzaLEATCore::UzaLEATCore(const CoreConfig& config) : config_(config), model_so_{
 UzaLEATCore::~UzaLEATCore() {
     if (model_so_.handle) {
         auto cleanup = (void (*)()) dlsym(model_so_.handle, "model_cleanup");
-        if (cleanup) {
-            cleanup();
-        }
-    }
-
-    if (model_so_.handle) {
+        if (cleanup) cleanup();
         dlclose(model_so_.handle);
-        model_so_.handle = nullptr;
     }
-
     #ifdef UZALEAT_USE_VULKAN
-        if (vulkan_) {
-            vulkan_->shutdown();
-            vulkan_.reset();
-            g_vk_global = nullptr;
-        }
+        if (vulkan_) { vulkan_->shutdown(); vulkan_.reset(); g_vk_global = nullptr; }
     #endif
 }
 
 bool UzaLEATCore::load_model_so(const std::string& path) {
     model_so_.handle = dlopen(path.c_str(), RTLD_NOW);
     if (!model_so_.handle) {
-        std::cerr << "Failed to load model .so: " << dlerror() << std::endl;
+        std::cerr << COLOR_RED << "Failed to load model .so: " << dlerror() << COLOR_RESET << std::endl;
         return false;
     }
     model_so_.init       = (decltype(model_so_.init))       dlsym(model_so_.handle, "model_init");
@@ -506,19 +622,19 @@ bool UzaLEATCore::load_model_so(const std::string& path) {
     model_so_.load_holdout = (decltype(model_so_.load_holdout)) dlsym(model_so_.handle, "model_load_holdout");
 
     if (!model_so_.init || !model_so_.train_step || !model_so_.generate || !model_so_.save || !model_so_.load) {
-        std::cerr << "Model .so missing required symbols (need: model_init, model_train_step, model_generate, model_save, model_load)" << std::endl;
+        std::cerr << COLOR_RED << "Model .so missing required symbols" << COLOR_RESET << std::endl;
         dlclose(model_so_.handle);
         model_so_.handle = nullptr;
         return false;
     }
-    std::cout << "Model .so loaded: " << path << std::endl;
+    std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Model .so loaded: " << path << std::endl;
     return true;
 }
 
 bool UzaLEATCore::load_plugin() {
     std::ifstream file(config_.plugin_path);
     if (!file) {
-        std::cerr << "Cannot open plugin: " << config_.plugin_path << std::endl;
+        std::cerr << COLOR_RED << "Cannot open plugin: " << config_.plugin_path << COLOR_RESET << std::endl;
         return false;
     }
     std::string content((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -527,16 +643,19 @@ bool UzaLEATCore::load_plugin() {
 }
 
 bool UzaLEATCore::prepare_tokenizer() {
-    if (!config_.tokenizer_path.empty() && std::ifstream(config_.tokenizer_path).good()) {
+    std::string tokenizer_path = config_.tokenizer_path.empty() ? "tokenizer.bin" : config_.tokenizer_path;
+    if (std::ifstream(tokenizer_path).good()) {
         try {
-            tokenizer_.load(config_.tokenizer_path);
-            std::cout << "Loaded tokenizer, vocab size = " << tokenizer_.vocab_size() << std::endl;
+            tokenizer_.load(tokenizer_path);
+            std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Loaded tokenizer from " << tokenizer_path << ", vocab size = " << tokenizer_.vocab_size() << std::endl;
             config_.vocab_size = tokenizer_.vocab_size();
             return true;
         } catch (const std::exception& e) {
-            std::cerr << "Failed to load tokenizer: " << e.what() << ", will train from data\n";
+            std::cerr << COLOR_YELLOW << "Failed to load tokenizer: " << e.what() << ", will train from data\n" << COLOR_RESET;
         }
     }
+
+    std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "Tokenizer not found. Reading data to train a new one...\n";
     StreamingDataset sample_ds(config_.data_path, 0);
     const char* env_in = std::getenv("UZALEAT_INPUT_KEY");
     const char* env_out = std::getenv("UZALEAT_OUTPUT_KEY");
@@ -551,16 +670,19 @@ bool UzaLEATCore::prepare_tokenizer() {
     while (sample_ds.next(ex) && count < 100000) {
         texts.push_back(ex.first);
         texts.push_back(ex.second);
+        if (count % 10000 == 0) {
+            std::cout << "\r" << COLOR_YELLOW << "  Read " << count << " samples for tokenizer..." << COLOR_RESET << std::flush;
+        }
         ++count;
     }
+    std::cout << "\n";
     if (texts.empty()) {
-        std::cerr << "No data for tokenizer training\n";
+        std::cerr << COLOR_RED << "No data for tokenizer training\n" << COLOR_RESET;
         return false;
     }
     tokenizer_.train(texts, 5000);
-    std::string tokenizer_save_path = config_.tokenizer_path.empty() ? "tokenizer.bin" : config_.tokenizer_path;
-    tokenizer_.save(tokenizer_save_path);
-    std::cout << "Trained tokenizer, vocab size = " << tokenizer_.vocab_size() << std::endl;
+    tokenizer_.save(tokenizer_path);
+    std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Trained tokenizer saved to " << tokenizer_path << ", vocab size = " << tokenizer_.vocab_size() << std::endl;
     config_.vocab_size = tokenizer_.vocab_size();
     return true;
 }
@@ -573,60 +695,89 @@ void UzaLEATCore::train() {
 
     if (use_so) {
         if (!load_model_so(config_.model_so_path)) return;
+        model_so_.init(config_.hidden_size, config_.num_layers, config_.vocab_size,
+                       config_.context_size, config_.tt_rank, config_.num_experts,
+                       config_.window_size, config_.update_interval);
+
+        if (config_.holdout_percentage > 0.0f) {
+            if (!std::ifstream("holdout.jsonl").good()) {
+                std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "Auto-generating holdout.jsonl (" << (config_.holdout_percentage * 100.0f) << "%)...\n";
+                StreamingDataset h_ds(config_.data_path, 0);
+                std::ofstream hf("holdout.jsonl");
+                std::pair<std::string, std::string> ex;
+                std::mt19937 rng(std::random_device{}());
+                std::uniform_real_distribution<float> dist(0.0f, 1.0f);
+                int count = 0;
+                while (h_ds.next(ex) && count < 50000) {
+                    if (h_ds.current_input_key_.empty() || h_ds.current_output_key_.empty()) break;
+                    if (dist(rng) < config_.holdout_percentage) {
+                        auto escape = [](std::string s) {
+                            std::replace(s.begin(), s.end(), '"', '\'');
+                            std::string out;
+                            for (char c : s) {
+                                if (c == '\n') out += "\\n";
+                                else if (c == '\r') out += "\\r";
+                                else if (c == '\t') out += "\\t";
+                                else out += c;
+                            }
+                            return out;
+                        };
+                        std::string in = escape(ex.first);
+                        std::string out = escape(ex.second);
+                        hf << "{\"" << h_ds.current_input_key_ << "\":\"" << in << "\",\"" << h_ds.current_output_key_ << "\":\"" << out << "\"}\n";
+                        count++;
+                    }
+                }
+                hf.close();
+                std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Holdout generated with " << count << " samples.\n";
+            }
+            if (model_so_.load_holdout) {
+                model_so_.load_holdout("holdout.jsonl");
+                std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "Loaded holdout.jsonl for validation gating\n";
+            }
+        }
+    } else if (use_gutr) {
+        if (!load_plugin()) return;
+        program_.set_global("H", GUTRValue::integer(config_.hidden_size));
+        program_.set_global("L", GUTRValue::integer(config_.num_layers));
+        program_.set_global("V", GUTRValue::integer(config_.vocab_size));
+        program_.set_global("ctx_len", GUTRValue::integer(config_.context_size));
+        program_.set_global("tt_rank", GUTRValue::integer(config_.tt_rank));
+        program_.set_global("proj_rank", GUTRValue::integer(config_.proj_rank));
+        program_.set_global("update_interval", GUTRValue::integer(config_.update_interval));
+        program_.set_global("num_experts", GUTRValue::integer(config_.num_experts));
+        program_.set_global("window_size", GUTRValue::integer(config_.window_size));
+        program_.init("{}");
+    } else {
+        std::cerr << COLOR_RED << "Error: need --plugin or --model-so\n" << COLOR_RESET;
+        return;
     }
 
     if (!config_.model_path.empty() && std::ifstream(config_.model_path).good()) {
-        std::cout << "Loading existing model from " << config_.model_path << std::endl;
+        std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "Loading existing model from " << config_.model_path << std::endl;
         if (use_so) model_so_.load(config_.model_path.c_str());
         else program_.load(config_.model_path);
-    } else {
-        if (use_so) {
-            model_so_.init(config_.hidden_size, config_.num_layers, config_.vocab_size,
-                           config_.context_size, config_.tt_rank, config_.num_experts,
-                           config_.window_size, config_.update_interval);
-            if (use_so) {
-                if (model_so_.load_holdout) {
-                    std::ifstream hf("holdout.jsonl");
-                    if (hf.good()) {
-                        hf.close();
-                        model_so_.load_holdout("holdout.jsonl");
-                        std::cout << "Loaded holdout.jsonl for validation gating\n";
-                    }
-                }
-            }
-        } else if (use_gutr) {
-            if (!load_plugin()) return;
-            program_.set_global("H", GUTRValue::integer(config_.hidden_size));
-            program_.set_global("L", GUTRValue::integer(config_.num_layers));
-            program_.set_global("V", GUTRValue::integer(config_.vocab_size));
-            program_.set_global("ctx_len", GUTRValue::integer(config_.context_size));
-            program_.set_global("tt_rank", GUTRValue::integer(config_.tt_rank));
-            program_.set_global("proj_rank", GUTRValue::integer(config_.proj_rank));
-            program_.set_global("update_interval", GUTRValue::integer(config_.update_interval));
-            program_.set_global("num_experts", GUTRValue::integer(config_.num_experts));
-            program_.set_global("window_size", GUTRValue::integer(config_.window_size));
-            program_.init("{}");
-        } else {
-            std::cerr << "Error: need --plugin or --model-so\n";
-            return;
-        }
     }
 
     StreamingDataset dataset(config_.data_path, config_.shuffle_buffer);
     size_t step = 0;
     double epoch_loss_sum = 0.0;
     int epoch_token_count = 0;
-    int max_epochs = std::min(config_.epochs, 40);
+    int max_epochs = config_.epochs;
+
     for (int epoch = 0; epoch < max_epochs; ++epoch) {
         dataset.reset();
         int steps = 0;
         epoch_loss_sum = 0.0;
         epoch_token_count = 0;
         std::pair<std::string, std::string> ex;
+
+        ModelMetrics metrics{};
+        float step_loss = 0.0f;
         while (dataset.next(ex)) {
             if (interrupted_) {
-                std::string save_path = config_.model_path.empty() ? "interrupted.gguf" : config_.model_path;
-                std::cout << "\nInterrupted. Saving to " << save_path << "...\n";
+                std::string save_path = config_.model_path.empty() ? "interrupted.uleat" : config_.model_path;
+                std::cout << "\n" << COLOR_YELLOW << "[Core] Interrupted. Saving to " << save_path << "...\n" << COLOR_RESET;
                 if (use_so) model_so_.save(save_path.c_str());
                 else program_.save(save_path);
                 return;
@@ -649,18 +800,32 @@ void UzaLEATCore::train() {
                 tgt[i] = full_tok[i + 1];
             }
 
-            float step_loss = 0.0f;
-                if (use_so) {
-                    step_loss = model_so_.train_step(inp.data(), tgt.data(), seq_len, config_.learning_rate);
-                } else {
-                    program_.train_step(inp, tgt, config_.learning_rate);
-                }
+            if (use_so) {
+                step_loss = model_so_.train_step(inp.data(), tgt.data(), seq_len, config_.learning_rate, &metrics);
+            } else {
+                program_.train_step(inp, tgt, config_.learning_rate);
+                metrics.loss = step_loss;
+                metrics.step = step;
+            }
 
-                ++steps; ++step;
-                if (step_loss < 100.0f) {
-                    epoch_loss_sum += step_loss * seq_len;
-                    epoch_token_count += seq_len;
-                }
+            ++steps; ++step;
+            if (step_loss < 100.0f) {
+                epoch_loss_sum += step_loss * seq_len;
+                epoch_token_count += seq_len;
+            }
+
+            std::cout << "\r\033[K"
+                      << COLOR_BOLD << COLOR_CYAN << "[uzaLEAT]" << COLOR_RESET << " "
+                      << COLOR_YELLOW << "Step:" << COLOR_RESET << " " << std::setw(7) << metrics.step << " | "
+                      << COLOR_RED << "Loss:" << COLOR_RESET << " " << std::fixed << std::setprecision(4) << metrics.loss << " | "
+                      << COLOR_MAGENTA << "PPL:" << COLOR_RESET << " " << std::setprecision(2) << metrics.ppl << " | "
+                      << COLOR_GREEN << "GPU:" << COLOR_RESET << " " << metrics.gpu_calls << "/" << (metrics.gpu_calls + metrics.cpu_fallbacks) << " | "
+                      << COLOR_BLUE << "FL:" << COLOR_RESET << " " << metrics.fl_updates;
+
+            if (metrics.custom_info[0] != '\0') {
+                std::cout << " | " << COLOR_BOLD << metrics.custom_info << COLOR_RESET;
+            }
+            std::cout << "    " << std::flush;
 
             if (step % config_.sample_every == 0) {
                 std::vector<int> gen(config_.max_tokens_sample);
@@ -671,65 +836,46 @@ void UzaLEATCore::train() {
                 else
                     len = program_.generate(inp_tok, gen, config_.max_tokens_sample, config_.temperature, config_.top_p);
                 std::string decoded = tokenizer_.decode(std::vector<int>(gen.begin(), gen.begin()+len));
-                std::string clean;
-                for (char c : decoded) {
-                    if (c >= 32 && c < 127) clean += c;
-                    else if (c == '\n') clean += "\\n";
-                }
-                std::cout << "\n[Sample] \"" << ex.first << "\" -> \"" << clean << "\"\n";
-                std::cout << "[Sample]   inp_tok=";
-                for (int t : inp_tok) std::cout << t << ",";
-                std::cout << " gen_tok=";
-                for (int i = 0; i < len; ++i) std::cout << gen[i] << ",";
-                std::cout << std::endl;
+                std::cout << "\n" << COLOR_CYAN << "[Sample] " << COLOR_RESET
+                          << "Prompt: " << COLOR_YELLOW << "\"" << ex.first << "\"\n" << COLOR_RESET
+                          << COLOR_CYAN << "          " << COLOR_RESET
+                          << "Output: " << COLOR_GREEN << "\"" << decoded << "\"\n" << COLOR_RESET;
             }
         }
         float epoch_avg_loss = epoch_token_count > 0 ? (float)(epoch_loss_sum / epoch_token_count) : 0.0f;
         float epoch_ppl = std::exp(epoch_avg_loss);
-        std::cout << "\n>>> Epoch " << epoch+1 << "/" << max_epochs
+        std::cout << "\n" << COLOR_BOLD << COLOR_GREEN << ">>> Epoch " << epoch+1 << "/" << max_epochs
                   << " done | AvgLoss: " << std::fixed << std::setprecision(4) << epoch_avg_loss
                   << " | PPL: " << std::setprecision(2) << epoch_ppl
-                  << " | Tokens: " << epoch_token_count
-                  << std::endl;
+                  << " | Tokens: " << epoch_token_count << COLOR_RESET << std::endl;
 
-        if ((epoch + 1) % 10 == 0 || epoch == config_.epochs - 1) {
-            std::string ckpt = "checkpoint_epoch_" + std::to_string(epoch+1) + ".gguf";
+        if ((epoch + 1) % 10 == 0 || epoch == max_epochs - 1) {
+            std::string ckpt = "checkpoint_epoch_" + std::to_string(epoch+1) + ".uleat";
             if (use_so) model_so_.save(ckpt.c_str());
             else program_.save(ckpt);
         }
     }
-    std::string final_path = config_.model_path.empty() ? "test.gguf" : config_.model_path;
+    std::string final_path = config_.model_path.empty() ? "test.uleat" : config_.model_path;
     if (use_so) model_so_.save(final_path.c_str());
     else program_.save(final_path);
-    std::cout << "Training complete. Model saved to " << final_path << std::endl;
+    std::cout << COLOR_BOLD << COLOR_GREEN << "[Core] Training complete. Model saved to " << final_path << COLOR_RESET << std::endl;
 
     try {
         for (int e = 1; e <= max_epochs; ++e) {
-            std::string ckpt = "checkpoint_epoch_" + std::to_string(e) + ".gguf";
+            std::string ckpt = "checkpoint_epoch_" + std::to_string(e) + ".uleat";
             if (std::ifstream(ckpt).good() && ckpt != final_path)
                 std::remove(ckpt.c_str());
         }
-        if (std::ifstream("final.gguf").good() && "final.gguf" != final_path)
-            std::remove("final.gguf");
-        if (std::ifstream("interrupted.gguf").good())
-            std::remove("interrupted.gguf");
+        if (std::ifstream("final.uleat").good() && "final.uleat" != final_path)
+            std::remove("final.uleat");
+        if (std::ifstream("interrupted.uleat").good())
+            std::remove("interrupted.uleat");
         for (int i = 0; i < 100; ++i) {
-            std::string stage = "stage_" + std::to_string(i) + ".gguf";
+            std::string stage = "stage_" + std::to_string(i) + ".uleat";
             if (std::ifstream(stage).good() && stage != final_path)
                 std::remove(stage.c_str());
         }
-        try {
-            for (auto& entry : fs::directory_iterator(".")) {
-                if (entry.path().extension() == ".py")
-                    fs::remove(entry.path());
-            }
-        } catch (...) {}
     } catch (...) {}
-
-    if (use_so && model_so_.handle) {
-        auto cleanup = (void (*)()) dlsym(model_so_.handle, "model_cleanup");
-        if (cleanup) cleanup();
-    }
 }
 
 void UzaLEATCore::chat() {
@@ -738,13 +884,6 @@ void UzaLEATCore::chat() {
 
     if (use_so) {
         if (!load_model_so(config_.model_so_path)) return;
-        model_so_.load(config_.model_path.c_str());
-    } else if (use_gutr) {
-        if (!load_plugin()) return;
-        program_.load(config_.model_path);
-    } else {
-        std::cerr << "Error: need --plugin or --model-so\n";
-        return;
     }
 
     if (use_so && model_so_.get_tokenizer_size && model_so_.get_tokenizer_data) {
@@ -758,41 +897,53 @@ void UzaLEATCore::chat() {
             tmp.close();
             tokenizer_.load(tmp_path);
             std::remove(tmp_path.c_str());
-            std::cout << "Loaded tokenizer from model (vocab=" << tokenizer_.vocab_size() << ")" << std::endl;
-        }
-    }
-    if (!config_.tokenizer_path.empty() && std::ifstream(config_.tokenizer_path).good()) {
-        try { tokenizer_.load(config_.tokenizer_path); }
-        catch (const std::exception& e) {
-            std::cerr << "Failed to load tokenizer from file: " << e.what() << std::endl;
+            std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Loaded tokenizer from model (vocab=" << tokenizer_.vocab_size() << ")" << std::endl;
         }
     }
 
-    if (tokenizer_.vocab_size() <= 256) {
-        std::string fallback_path = "tokenizer.bin";
-        if (std::ifstream(fallback_path).good()) {
-            try {
-                tokenizer_ = Tokenizer();
-                tokenizer_.load(fallback_path);
-                std::cout << "Loaded tokenizer from " << fallback_path
-                          << " (vocab=" << tokenizer_.vocab_size() << ")" << std::endl;
-            } catch (const std::exception& e) {
-                std::cerr << "Fallback tokenizer load failed: " << e.what() << std::endl;
-            }
+    std::string tokenizer_path = config_.tokenizer_path.empty() ? "tokenizer.bin" : config_.tokenizer_path;
+    if (std::ifstream(tokenizer_path).good()) {
+        try { tokenizer_.load(tokenizer_path); }
+        catch (const std::exception& e) {
+            std::cerr << COLOR_YELLOW << "Failed to load tokenizer from file: " << e.what() << "\n" << COLOR_RESET;
         }
     }
 
     if (tokenizer_.vocab_size() == 0) {
-        std::cerr << "Tokenizer not found. Provide --tokenizer or use a GGUF with embedded tokenizer.\n";
+        std::cerr << COLOR_RED << "Tokenizer not found. Provide --tokenizer or use a model with embedded tokenizer.\n" << COLOR_RESET;
+        return;
+    }
+    config_.vocab_size = tokenizer_.vocab_size();
+
+    if (use_so) {
+        model_so_.init(config_.hidden_size, config_.num_layers, config_.vocab_size,
+                       config_.context_size, config_.tt_rank, config_.num_experts,
+                       config_.window_size, config_.update_interval);
+        model_so_.load(config_.model_path.c_str());
+    } else if (use_gutr) {
+        if (!load_plugin()) return;
+        program_.set_global("H", GUTRValue::integer(config_.hidden_size));
+        program_.set_global("L", GUTRValue::integer(config_.num_layers));
+        program_.set_global("V", GUTRValue::integer(config_.vocab_size));
+        program_.set_global("ctx_len", GUTRValue::integer(config_.context_size));
+        program_.set_global("tt_rank", GUTRValue::integer(config_.tt_rank));
+        program_.set_global("proj_rank", GUTRValue::integer(config_.proj_rank));
+        program_.set_global("update_interval", GUTRValue::integer(config_.update_interval));
+        program_.set_global("num_experts", GUTRValue::integer(config_.num_experts));
+        program_.set_global("window_size", GUTRValue::integer(config_.window_size));
+        program_.init("{}");
+        program_.load(config_.model_path);
+    } else {
+        std::cerr << COLOR_RED << "Error: need --plugin or --model-so\n" << COLOR_RESET;
         return;
     }
 
-    std::cout << "Tokenizer loaded, vocab size = " << tokenizer_.vocab_size() << std::endl;
-    std::cout << "Chat mode. Type 'quit' to exit.\n";
+    std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Tokenizer loaded, vocab size = " << tokenizer_.vocab_size() << std::endl;
+    std::cout << COLOR_BOLD << COLOR_CYAN << "Chat mode. Type 'quit' to exit.\n" << COLOR_RESET;
 
     std::string prompt;
     while (true) {
-        std::cout << "> ";
+        std::cout << COLOR_BOLD << COLOR_YELLOW << "> " << COLOR_RESET;
         std::getline(std::cin, prompt);
         if (prompt == "quit") break;
         auto inp = tokenizer_.encode(prompt);
@@ -803,7 +954,7 @@ void UzaLEATCore::chat() {
                                     config_.temperature, config_.top_p);
         else
             len = program_.generate(inp, gen, config_.max_tokens_sample, config_.temperature, config_.top_p);
-        std::cout << tokenizer_.decode(std::vector<int>(gen.begin(), gen.begin()+len)) << std::endl;
+        std::cout << COLOR_GREEN << tokenizer_.decode(std::vector<int>(gen.begin(), gen.begin()+len)) << COLOR_RESET << std::endl;
     }
 }
 

@@ -1,0 +1,84 @@
+# uzaLEAT Build System (umk)
+
+CXX = g++
+GLSLC = glslc
+GLSLC_FLAGS = -O -fshader-stage=compute --target-env=vulkan1.2
+
+VK_INC_PATH = $(shell nix-build --no-out-link '<nixpkgs>' -A vulkan-headers)
+VK_LIB_PATH = $(shell nix-build --no-out-link '<nixpkgs>' -A vulkan-loader)
+
+CXXFLAGS = -std=c++17 -O3 -march=native -mtune=native -fopenmp -fPIC -Wall -Wextra -I. -I$(VK_INC_PATH)/include -DUZALEAT_USE_VULKAN
+LDFLAGS = -lpthread -ldl -fopenmp -rdynamic -L$(VK_LIB_PATH)/lib -lvulkan
+VULKAN_SRC = vulkan_backend.cpp
+
+SRCS = main.cpp uzaleat_core.cpp gutr_parser.cpp gutr_vm.cpp $(VULKAN_SRC)
+OBJS = $(SRCS:.cpp=.o)
+
+SHADERS = shaders/matmul_small.spv shaders/matmul_medium.spv shaders/matmul_large.spv shaders/softmax.spv shaders/wkv.spv shaders/gelu.spv shaders/sigmoid.spv shaders/rms_norm.spv shaders/ew_mul.spv shaders/ew_add.spv shaders/lif.spv
+
+# Pattern Rules
+%.o: %.cpp
+    $(CXX) $(CXXFLAGS) -c -o $@ $<
+eoc
+
+shaders/%.spv: shaders/%.comp
+    mkdir -p shaders
+    $(GLSLC) $(GLSLC_FLAGS) $< -o $@
+eoc
+
+shaders: $(SHADERS)
+    echo "Shaders compiled."
+eoc
+
+uzaLEAT: shaders $(OBJS)
+    $(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDFLAGS)
+eoc
+
+libevangelion.so: evangelion.o
+    $(CXX) $(CXXFLAGS) -fPIC -shared -o $@ $^ $(LDFLAGS)
+eoc
+
+libslesa.so: slesa_flettohm.o
+    $(CXX) $(CXXFLAGS) -fPIC -shared -o $@ $^ $(LDFLAGS)
+eoc
+
+build: uzaLEAT
+    echo "=== BUILD COMPLETE ==="
+eoc
+
+evangelion: libevangelion.so
+    echo "=== EVANGELION BUILD COMPLETE ==="
+eoc
+
+model: libslesa.so
+    echo "=== SLESA BUILD COMPLETE ==="
+eoc
+
+libaethalpha.so: aeth_alpha.o
+    $(CXX) $(CXXFLAGS) -fPIC -shared -o $@ $^ $(LDFLAGS)
+eoc
+
+aeth: libaethalpha.so
+    echo "=== AETH-ALPHA BUILD COMPLETE ==="
+eoc
+
+tools/uleat2gguf: tools/uleat2gguf.cpp
+    $(CXX) $(CXXFLAGS) -o $@ $< -lpthread
+eoc
+
+tools/uleat2safetensors: tools/uleat2safetensors.cpp
+    $(CXX) $(CXXFLAGS) -o $@ $< -lpthread
+eoc
+
+u2gguf: tools/uleat2gguf
+    echo "=== ULEAT2GGUF BUILD COMPLETE ==="
+eoc
+
+u2st: tools/uleat2safetensors
+    echo "=== ULEAT2SAFETENSORS BUILD COMPLETE ==="
+eoc
+
+clean:
+    rm -f *.o uzaLEAT libslesa.so libevangelion.so shaders/*.spv
+    rm -f .umk_cache
+eoc

@@ -4,10 +4,13 @@ uzaLEAT*
 *.gutr
 *.bin
 slesa_flettohm.cpp
-EVAngelion.cpp
+evangelion.cpp
 *.so
-*.gguf
+*.uleat
 *.txt
 *.bin
 *.jsonl
 *.log
+shaders/*.spv
+.umk_cache
+aeth_alpha.cpp

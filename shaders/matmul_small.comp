@@ -1,8 +1,3 @@
-// ============================================================================
-// shaders/matmul_small.comp
-// Workgroup: 4×4 (16 threads). Для матриц < 256 элементов.
-// Оптимизирован под GCN: 1 wavefront = 64 threads → 4 workgroup'ы на CU.
-// ============================================================================
 #version 450
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
 
@@ -18,40 +13,47 @@ layout(push_constant) uniform Params {
     uint transB;
 };
 
-shared float As[4][5]; // padding для избежания bank conflicts
-shared float Bs[4][5];
+shared float As[4][4];
+shared float Bs[4][4];
 
 void main() {
-    uint row = gl_GlobalInvocationID.x;
-    uint col = gl_GlobalInvocationID.y;
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
 
     float sum = 0.0;
     uint tiles = (K + 3) / 4;
 
     for (uint t = 0; t < tiles; t++) {
-        // Кооперативная загрузка A
         uint aRow = row;
-        uint aCol = t * 4 + gl_LocalInvocationID.x;
+        uint aCol = t * 4 + tx;
         if (aRow < M && aCol < K) {
-            As[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = a[aRow * K + aCol];
+            if (transA == 1) {
+                As[ty][tx] = a[aCol * M + aRow];
+            } else {
+                As[ty][tx] = a[aRow * K + aCol];
+            }
         } else {
-            As[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = 0.0;
+            As[ty][tx] = 0.0;
         }
 
-        // Кооперативная загрузка B
-        uint bRow = t * 4 + gl_LocalInvocationID.y;
+        uint bRow = t * 4 + ty;
         uint bCol = col;
         if (bRow < K && bCol < N) {
-            Bs[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = b[bRow * N + bCol];
+            if (transB == 1) {
+                Bs[ty][tx] = b[bCol * K + bRow];
+            } else {
+                Bs[ty][tx] = b[bRow * N + bCol];
+            }
         } else {
-            Bs[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = 0.0;
+            Bs[ty][tx] = 0.0;
         }
 
         barrier();
 
-        // Вычисление
         for (uint k = 0; k < 4; k++) {
-            sum += As[gl_LocalInvocationID.y][k] * Bs[k][gl_LocalInvocationID.x];
+            sum += As[ty][k] * Bs[k][tx];
         }
 
         barrier();

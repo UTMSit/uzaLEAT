@@ -40,6 +40,12 @@ void print_usage(const char* prog) {
 }
 
 int main(int argc, char* argv[]) {
+
+    std::set_terminate([](){
+            std::cerr << "\n\033[31m[uzaLEAT FATAL] Unhandled exception (likely Vulkan OOM). Check VRAM!\033[0m\n";
+            std::exit(1);
+        });
+
     uzaleat::CoreConfig config;
 
     static struct option long_opts[] = {
@@ -68,6 +74,7 @@ int main(int argc, char* argv[]) {
         {"update-interval",required_argument, 0, 0},
         {"num-experts",    required_argument, 0, 0},
         {"window-size",    required_argument, 0, 0},
+        {"holdout-p",      required_argument, 0, 0},
         {"help",           no_argument,       0, 'h'},
         {0,0,0,0}
     };
@@ -103,6 +110,7 @@ int main(int argc, char* argv[]) {
         else if (opt == "update-interval")config.update_interval = std::stoi(optarg);
         else if (opt == "num-experts")    config.num_experts = std::stoi(optarg);
         else if (opt == "window-size")    config.window_size = std::stoi(optarg);
+        else if (opt == "holdout-p")      config.holdout_percentage = std::stof(optarg);
         else if (opt == "help")      print_usage(argv[0]);
     }
 

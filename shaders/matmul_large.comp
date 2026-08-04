@@ -1,8 +1,3 @@
-// ============================================================================
-// shaders/matmul_large.comp
-// Workgroup: 16×16 (256 threads). Для матриц > 4096 элементов.
-// Максимальная occupancy для GCN. Тайлинг 128×128.
-// ============================================================================
 #version 450
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -18,27 +13,47 @@ layout(push_constant) uniform Params {
     uint transB;
 };
 
-shared float As[16][17];
-shared float Bs[16][17];
+shared float As[16][16];
+shared float Bs[16][16];
 
 void main() {
-    uint row = gl_GlobalInvocationID.x;
-    uint col = gl_GlobalInvocationID.y;
+    uint row = gl_GlobalInvocationID.y;
+    uint col = gl_GlobalInvocationID.x;
+    uint tx = gl_LocalInvocationID.x;
+    uint ty = gl_LocalInvocationID.y;
 
     float sum = 0.0;
     uint tiles = (K + 15) / 16;
 
     for (uint t = 0; t < tiles; t++) {
-        uint aIdx = row * K + t * 16 + gl_LocalInvocationID.x;
-        As[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = (row < M && (t*16+gl_LocalInvocationID.x) < K) ? a[aIdx] : 0.0;
+        uint aRow = row;
+        uint aCol = t * 16 + tx;
+        if (aRow < M && aCol < K) {
+            if (transA == 1) {
+                As[ty][tx] = a[aCol * M + aRow];
+            } else {
+                As[ty][tx] = a[aRow * K + aCol];
+            }
+        } else {
+            As[ty][tx] = 0.0;
+        }
 
-        uint bIdx = (t * 16 + gl_LocalInvocationID.y) * N + col;
-        Bs[gl_LocalInvocationID.y][gl_LocalInvocationID.x] = ((t*16+gl_LocalInvocationID.y) < K && col < N) ? b[bIdx] : 0.0;
+        uint bRow = t * 16 + ty;
+        uint bCol = col;
+        if (bRow < K && bCol < N) {
+            if (transB == 1) {
+                Bs[ty][tx] = b[bCol * K + bRow];
+            } else {
+                Bs[ty][tx] = b[bRow * N + bCol];
+            }
+        } else {
+            Bs[ty][tx] = 0.0;
+        }
 
         barrier();
 
         for (uint k = 0; k < 16; k++) {
-            sum += As[gl_LocalInvocationID.y][k] * Bs[k][gl_LocalInvocationID.x];
+            sum += As[ty][k] * Bs[k][tx];
         }
 
         barrier();

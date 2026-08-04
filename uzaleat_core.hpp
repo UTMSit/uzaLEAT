@@ -20,6 +20,16 @@
 
 namespace uzaleat {
 
+struct ModelMetrics {
+    uint64_t step = 0;
+    float loss = 0.0f;
+    float ppl = 0.0f;
+    uint64_t fl_updates = 0;
+    uint64_t gpu_calls = 0;
+    uint64_t cpu_fallbacks = 0;
+    char custom_info[256] = {0};
+};
+
 struct CoreConfig {
     std::string plugin_path;
     std::string model_so_path;
@@ -51,12 +61,13 @@ struct CoreConfig {
     int window_size = 4096;
 
     bool use_gpu = false;
+    float holdout_percentage = 0.0f;
 };
 
 struct ModelSO {
     void* handle = nullptr;
     void (*init)(int,int,int,int,int,int,int,int);
-    float (*train_step)(const int*,const int*,int,float);
+    float (*train_step)(const int*,const int*,int,float, ModelMetrics*);
     int (*generate)(const int*,int,int*,int,float,float);
     void (*save)(const char*);
     void (*load)(const char*);
@@ -75,7 +86,6 @@ public:
         current_output_key_ = out;
     }
 
-public:
     std::string current_input_key_;
     std::string current_output_key_;
 private:
@@ -88,11 +98,19 @@ private:
     std::mt19937 rng_;
     std::mutex mutex_;
 
+    bool is_parquet_ = false;
+    std::vector<std::pair<std::string, std::string>> parquet_rows_;
+    size_t parquet_row_idx_ = 0;
+
+    std::string extract_next_json_object();
+    size_t parse_offset_ = 0; // ИСПРАВЛЕНИЕ: Убрали O(N^2) substr
+
     bool open_next_file();
     bool detect_keys_for_current_file();
     std::pair<std::string, std::string> detect_keys_from_sample(const std::vector<std::string>& sample);
     std::string extract_value(const std::string& json, const std::string& key);
     bool fill_buffer();
+    std::string line_buffer_;
 };
 
 class Tokenizer {
