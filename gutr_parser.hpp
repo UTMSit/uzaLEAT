@@ -2,10 +2,9 @@
 #define GUTR_PARSER_HPP
 
 #include <string>
+#include "gutr_vm.hpp"
 
 namespace uzaleat {
-
-class GUTRProgram;
 
 class GUTRParser {
 public:
