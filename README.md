@@ -50,6 +50,15 @@ To chat with a model, use the `--chat` option. You must specify the model file.
 * `--layers`: Set the number of layers.
 * `--context`: Set the context size.
 
+## Environment Flags
+* `UZALEAT_BASE_LM=1`: Compute training loss on every token, not only the
+  output half of each JSONL record. Use this for plain continuation
+  pre-training before any instruction or tool-protocol fine-tuning.
+* `UZALEAT_CHAT_MEMORY=N`: Keep the last `N` conversational turns in chat
+  mode and prepend them as `PREV:/NOW:` context. Default is off (stateless).
+* `UZALEAT_CKPT_EVERY=N`: Save a partial checkpoint every `N` training
+  records.
+
 ## C++ Plugin API
 You can write a C++ plugin to run models faster. The core program loads your plugin as a shared library. The plugin must export standard C functions. The core program calls these functions during training and generation.
 

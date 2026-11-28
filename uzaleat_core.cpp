@@ -1111,6 +1111,13 @@ void UzaLEATCore::train() {
             ckpt_every = std::atoll(env_ckpt);
             if (ckpt_every < 0) ckpt_every = 0;
         }
+        // Opt-in base-model mode: compute loss on every token, not only the
+        // output half of each JSONL record. Used to pre-train a plain
+        // continuation model before any SFT/tool protocol is introduced.
+        bool base_lm = false;
+        if (const char* env_base_lm = std::getenv("UZALEAT_BASE_LM")) {
+            base_lm = (std::atoi(env_base_lm) != 0);
+        }
         if (ckpt_every > 0) {
             std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET
                       << "Periodic checkpoint every " << ckpt_every << " steps\n";
@@ -1228,6 +1235,7 @@ void UzaLEATCore::train() {
             std::pair<std::string, std::string> ex;
             ModelMetrics metrics{};
             float step_loss = 0.0f;
+            size_t last_ckpt_step = 0;
 
             while (dataset.next(ex)) {
                 if (interrupted_) {
@@ -1260,7 +1268,7 @@ void UzaLEATCore::train() {
                 for (size_t i = 0; i < seq_len; ++i) {
                     inp[i] = full_tok[i];
                     tgt[i] = full_tok[i + 1];
-                    mask[i] = (i + 1 >= inp_tok.size()) ? 1 : 0;
+                    mask[i] = base_lm ? 1 : ((i + 1 >= inp_tok.size()) ? 1 : 0);
                 }
 
              			if (use_so) {
@@ -1289,7 +1297,9 @@ void UzaLEATCore::train() {
                 ++steps;
                 ++step;
 
-                if (use_so && ckpt_every > 0 && step % ckpt_every == 0) {
+                if (use_so && ckpt_every > 0 &&
+                    step - last_ckpt_step >= static_cast<size_t>(ckpt_every)) {
+                    last_ckpt_step = step;
                     std::string ckpt = config_.model_path.empty()
                         ? "interrupted.uleat"
                         : config_.model_path + ".partial";
@@ -1598,6 +1608,17 @@ void UzaLEATCore::chat() {
         std::cout << "<<READY>>\n" << std::flush;
     }
 
+    // Opt-in engine-side conversation memory. When enabled, previous turns are
+    // placed in the prompt in the same PREV:/NOW: format used by the
+    // multi-turn post-training data. Default keeps the stateless behaviour.
+    size_t memory_turns = 0;
+    if (const char* env_mem = std::getenv("UZALEAT_CHAT_MEMORY")) {
+        int n = std::atoi(env_mem);
+        memory_turns = n > 0 ? static_cast<size_t>(n) : 0;
+    }
+    std::vector<std::pair<std::string, std::string>> history;
+    const std::string eos_marker = "\xe2\x9f\xa6" "EOS" "\xe2\x9f\xa7";
+
     std::string prompt;
 
     while (true) {
@@ -1606,7 +1627,18 @@ void UzaLEATCore::chat() {
         if (!std::getline(std::cin, prompt)) break;
         if (prompt == "quit") break;
 
-        auto inp = tokenizer_.encode(prompt);
+        std::string full_prompt = prompt;
+        if (memory_turns > 0 && !history.empty()) {
+            std::string with_ctx = "PREV:\n";
+            for (const auto& turn : history) {
+                with_ctx += "user: " + turn.first + "\n";
+                with_ctx += "wander: " + turn.second + "\n";
+            }
+            with_ctx += "NOW:\n" + prompt;
+            full_prompt = with_ctx;
+        }
+
+        auto inp = tokenizer_.encode(full_prompt);
         if (inp.empty()) {
             if (config_.plain_mode) std::cout << "<<READY>>\n" << std::flush;
             continue;
@@ -1625,6 +1657,19 @@ void UzaLEATCore::chat() {
         if (len > static_cast<int>(gen.size())) len = static_cast<int>(gen.size());
 
         std::string decoded = tokenizer_.decode(std::vector<int>(gen.begin(), gen.begin() + len));
+
+        if (memory_turns > 0) {
+            std::string reply = decoded;
+            size_t marker = reply.find(eos_marker);
+            if (marker != std::string::npos) reply.erase(marker);
+            while (!reply.empty() && (reply.back() == '\n' || reply.back() == '\r' ||
+                                      reply.back() == ' ' || reply.back() == '\t')) {
+                reply.pop_back();
+            }
+            history.emplace_back(prompt, reply);
+            while (history.size() > memory_turns) history.erase(history.begin());
+        }
+
         if (config_.plain_mode) {
             plain_emit_generation(decoded);
         } else {
