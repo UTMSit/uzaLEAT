@@ -1,0 +1,39 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W { float wt[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer B { float bias[]; };
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    uint flags;
+} p;
+
+shared float red[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (row >= p.k) return;
+
+    uint base = row * p.n;
+    float acc = 0.0;
+    for (uint j = lid; j < p.n; j += 256u) acc += wt[base + j] * x[j];
+
+    red[lid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (lid < s) red[lid] += red[lid + s];
+        barrier();
+    }
+
+    if (lid == 0u) {
+        float r = red[0];
+        if ((p.flags & 2u) != 0u) r += bias[row];
+        if ((p.flags & 1u) != 0u) r += y[row];
+        y[row] = r;
+    }
+}

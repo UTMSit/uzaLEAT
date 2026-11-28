@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer G { float g[]; };
+layout(set = 0, binding = 1) readonly buffer A { float a[]; };
+layout(set = 0, binding = 2) readonly buffer B { float b[]; };
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint n;
+    float decay;
+} p;
+
+void main() {
+    uint ni = gl_GlobalInvocationID.x;
+    uint ki = gl_GlobalInvocationID.y;
+    if (ni >= p.n || ki >= p.k) return;
+    uint idx = ki * p.n + ni;
+    g[idx] = g[idx] * p.decay + a[ki] * b[ni];
+}

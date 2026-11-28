@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W { float wt[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer B { float bias[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint k;
+    uint flags;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+
+    float a0 = 0.0;
+    float a1 = 0.0;
+    float a2 = 0.0;
+    float a3 = 0.0;
+
+    uint stride = p.n;
+    uint base = i;
+    uint t = 0;
+
+    for (; t + 4u <= p.k; t += 4u) {
+        a0 += wt[base] * x[t];
+        a1 += wt[base + stride] * x[t + 1u];
+        a2 += wt[base + 2u * stride] * x[t + 2u];
+        a3 += wt[base + 3u * stride] * x[t + 3u];
+        base += 4u * stride;
+    }
+    for (; t < p.k; ++t) {
+        a0 += wt[base] * x[t];
+        base += stride;
+    }
+
+    float acc = (a0 + a1) + (a2 + a3);
+
+    if ((p.flags & 2u) != 0u) acc += bias[i];
+    if ((p.flags & 1u) != 0u) acc += y[i];
+    y[i] = acc;
+}

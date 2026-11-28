@@ -1,0 +1,35 @@
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0) buffer In { float x[]; };
+layout(set = 0, binding = 1) buffer Out { float y[]; };
+
+layout(push_constant) uniform Push {
+    uint cols;
+} p;
+
+void main() {
+    uint n = p.cols;
+    if (n == 0) return;
+
+    float m = x[0];
+
+    for (uint i = 1; i < n; ++i) {
+        m = max(m, x[i]);
+    }
+
+    float s = 0.0;
+
+    for (uint i = 0; i < n; ++i) {
+        float e = exp(x[i] - m);
+        y[i] = e;
+        s += e;
+    }
+
+    if (s == 0.0) s = 1.0;
+
+    for (uint i = 0; i < n; ++i) {
+        y[i] /= s;
+    }
+}

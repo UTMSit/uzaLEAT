@@ -1,0 +1,68 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer Membrane { float v[]; };
+layout(set = 0, binding = 1) readonly buffer Current { float cur[]; };
+layout(set = 0, binding = 2) buffer TraceFast { float tf[]; };
+layout(set = 0, binding = 3) buffer TraceMid { float tm[]; };
+layout(set = 0, binding = 4) buffer TraceSlow { float ts[]; };
+layout(set = 0, binding = 5) readonly buffer Threshold { float th[]; };
+layout(set = 0, binding = 6) writeonly buffer SpikesPacked { uint packed[]; };
+layout(set = 0, binding = 7) writeonly buffer SpikesFloat { float spk[]; };
+layout(set = 0, binding = 8) writeonly buffer PrevFast { float pf[]; };
+layout(set = 0, binding = 9) writeonly buffer PrevMid { float pm[]; };
+layout(set = 0, binding = 10) writeonly buffer PrevSlow { float ps[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    float leak;
+    float decay_fast;
+    float decay_mid;
+    float decay_slow;
+} p;
+
+shared uint tile[16];
+
+void main() {
+    uint local = gl_LocalInvocationID.x;
+    uint base = gl_WorkGroupID.x * 256u;
+    uint i = base + local;
+
+    if (local < 16u) tile[local] = 0u;
+    barrier();
+
+    uint level = 0u;
+
+    if (i < p.n) {
+        float theta = max(th[i], 1e-3);
+        float mem = v[i] * p.leak + cur[i];
+
+        float t0 = tf[i];
+        float t1 = tm[i];
+        float t2 = ts[i];
+        pf[i] = t0;
+        pm[i] = t1;
+        ps[i] = t2;
+
+        if (mem >= theta) { level = 1u; mem -= theta; }
+        if (mem >= theta) { level = 2u; mem -= theta; }
+        if (mem >= theta) { level = 3u; mem -= theta; }
+
+        mem = clamp(mem, -theta, theta);
+
+        float s = float(level);
+        v[i] = mem;
+        spk[i] = s;
+        tf[i] = t0 * p.decay_fast + (1.0 - p.decay_fast) * s;
+        tm[i] = t1 * p.decay_mid  + (1.0 - p.decay_mid)  * s;
+        ts[i] = t2 * p.decay_slow + (1.0 - p.decay_slow) * s;
+    }
+
+    atomicOr(tile[local >> 4], level << ((local & 15u) * 2u));
+    barrier();
+
+    if (local < 16u) {
+        uint word = (base >> 4) + local;
+        if ((word << 4) < p.n) packed[word] = tile[local];
+    }
+}

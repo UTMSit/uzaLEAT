@@ -9,9 +9,9 @@
 #include <functional>
 #include <mutex>
 #include <stdexcept>
-#include <any>
 
 namespace uzagpt { struct GPUBuffer; class VulkanBackend; }
+extern uzagpt::VulkanBackend* g_vk_global;
 
 namespace uzaleat {
 
@@ -29,6 +29,7 @@ struct Tensor {
     Tensor() = default;
     explicit Tensor(const std::vector<size_t>& sh, bool req_grad = true);
     Tensor(const std::vector<size_t>& sh, float fill_value, bool req_grad = true);
+    ~Tensor() { free_gpu(); }
 
     size_t size() const;
     void zero_grad();
@@ -40,6 +41,9 @@ struct Tensor {
     void sync_to_gpu();
     void free_gpu();
 };
+
+struct GUTRFunction;
+struct GUTRContext;
 
 struct GUTRValue {
     ValueType type = ValueType::NIL;
@@ -111,7 +115,7 @@ struct BytecodeChunk {
 struct GUTRUserFunction : public GUTRFunction {
     BytecodeChunk chunk;
     std::vector<std::string> param_names;
-    std::shared_ptr<GUTRContext> closure;
+    std::shared_ptr<GUTRContext> global_ctx;
     GUTRValue call(const std::vector<GUTRValue>& args) override;
 };
 
@@ -163,6 +167,7 @@ struct GUTRIndexExpr : public GUTRExpr {
 struct GUTRAssignExpr : public GUTRExpr {
     std::string var_name;
     std::shared_ptr<GUTRExpr> value;
+    bool is_let = false;
     void compile(Compiler& comp) override;
 };
 
@@ -241,20 +246,21 @@ class Compiler {
 public:
     BytecodeChunk chunk;
     std::shared_ptr<Compiler> parent;
-    std::vector<std::pair<int, int>> break_patches;
-    std::vector<std::pair<int, int>> continue_patches;
+
+    std::vector<std::vector<int>> break_patches;
+    std::vector<std::vector<int>> continue_patches;
 
     Compiler(std::shared_ptr<Compiler> p = nullptr) : parent(p) {}
 
     int add_constant(const GUTRValue& v);
     int resolve_local(const std::string& name);
     int declare_local(const std::string& name);
-
     void emit(OpCode op);
     void emit_byte(uint8_t b);
     void emit_int(int32_t i);
     int emit_jump(OpCode op);
     void patch_jump(int offset);
+    void patch_jump_locations(const std::vector<int>& locations, int target);
 };
 
 class VM {
@@ -263,6 +269,8 @@ public:
     VM(std::shared_ptr<GUTRContext> ctx) : global_ctx(ctx) {}
     GUTRValue run(GUTRUserFunction* func, std::vector<GUTRValue> args);
 };
+
+void register_builtins(std::shared_ptr<GUTRContext> ctx);
 
 class GUTRProgram {
 public:
@@ -282,14 +290,12 @@ public:
     GUTRValue get_global(const std::string& key) const { return global_ctx->get(key); }
 
     void init(const std::string& config_json);
-    void train_step(const std::vector<int>& input, const std::vector<int>& target, float lr);
+    float train_step(const std::vector<int>& input, const std::vector<int>& target, const std::vector<int>& mask, float lr);
     void save(const std::string& path);
     void load(const std::string& path);
     int generate(const std::vector<int>& prompt, std::vector<int>& output, int max_tokens, float temp, float top_p);
 };
 
-void register_builtins(std::shared_ptr<GUTRContext> ctx);
-
-}
+} // namespace uzaleat
 
 #endif

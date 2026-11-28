@@ -1,0 +1,20 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Membrane { float v[]; };
+layout(set = 0, binding = 1) readonly buffer Threshold { float th[]; };
+layout(set = 0, binding = 2) readonly buffer GS { float gs[]; };
+layout(set = 0, binding = 3) writeonly buffer GH { float gh[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    float gamma;
+} p;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= p.n) return;
+    float theta = max(th[i], 1e-3);
+    float u = clamp(v[i] / theta, -1.0, 1.0);
+    gh[i] = gs[i] * p.gamma * (1.0 - u * u) / theta;
+}

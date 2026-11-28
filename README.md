@@ -24,13 +24,13 @@ Run `umk build` to make the main program.
 To train a model, use the `--train` option. You must specify the data path and the model path.
 
 ```bash
-./uzaLEAT --train --data ./data --model-so ./libslesa.so --gpu
+./uzaLEAT --train --data ./data --model-so ./libmodel.so --gpu
 ```
 
 To chat with a model, use the `--chat` option. You must specify the model file.
 
 ```bash
-./uzaLEAT --chat --model-so ./libslesa.so --model ./model.uleat
+./uzaLEAT --chat --model-so ./libmodel.so --model ./model.uleat
 ```
 
 ## Configuration Options

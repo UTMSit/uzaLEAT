@@ -39,6 +39,8 @@ struct DescriptorSetSlot {
 
 class VulkanBackend {
 public:
+    static constexpr uint32_t PUSH_CONSTANT_BYTES = 128;
+
     VulkanBackend();
     ~VulkanBackend();
 
@@ -56,6 +58,8 @@ public:
     void begin_batch();
     void end_batch();
     void flush();
+
+    void dispatch_dynamic(const std::string& name, const std::vector<GPUBuffer*>& bufs, const std::vector<uint32_t>& push, uint32_t wx, uint32_t wy, uint32_t wz);
 
     void matmul(GPUBuffer* A, GPUBuffer* B, GPUBuffer* C,
                 uint32_t M, uint32_t K, uint32_t N,
@@ -84,6 +88,13 @@ public:
     VkCommandBuffer get_current_cmd() const { return current_cmd_; }
 
 private:
+    std::vector<DescriptorSetSlot*> active_desc_slots_;
+    GPUBuffer* dummy_buffer_ = nullptr;
+
+    void track_descriptor_set(DescriptorSetSlot* slot);
+    void release_active_descriptor_sets();
+    void barrier_compute_to_compute();
+
     VkInstance instance_ = VK_NULL_HANDLE;
     VkPhysicalDevice physical_device_ = VK_NULL_HANDLE;
     VkDevice device_ = VK_NULL_HANDLE;
@@ -149,6 +160,8 @@ private:
 
     GPUConfig config_;
 
+        std::unordered_map<std::string, VkPipeline> dynamic_pipelines_;
+
     std::vector<uint32_t> matmul_small_spv_;
     std::vector<uint32_t> matmul_medium_spv_;
     std::vector<uint32_t> matmul_large_spv_;
@@ -173,6 +186,7 @@ private:
     void allocate_buffer_pool();
     void allocate_staging_buffer();
 
+    VkDeviceSize pool_slot_size() const;
     uint32_t find_memory_type(uint32_t type_filter, VkMemoryPropertyFlags props) const;
     VkShaderModule create_shader_module(const std::vector<uint32_t>& spirv) const;
     VkPipeline create_compute_pipeline(VkShaderModule shader,

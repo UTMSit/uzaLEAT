@@ -1,0 +1,15 @@
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(set = 0, binding = 0) buffer P { float prob[]; };
+layout(set = 0, binding = 1) buffer Loss { float loss[]; };
+
+layout(push_constant) uniform Push {
+    uint idx;
+} pc;
+
+void main() {
+    float v = max(prob[pc.idx], 1e-12);
+    loss[0] += -log(v);
+}

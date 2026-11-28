@@ -11,6 +11,7 @@
 #include <atomic>
 #include <unordered_map>
 #include <functional>
+#include <cstdint>
 #include "gutr_vm.hpp"
 #include <dlfcn.h>
 
@@ -38,6 +39,9 @@ struct CoreConfig {
     std::string model_path;
     bool train_mode = false;
     bool chat_mode = false;
+    // Machine-readable chat protocol: no ANSI colors, no "> " prompt,
+    // newline-delimited generations and a "<<READY>>" sentinel line.
+    bool plain_mode = false;
 
     size_t hidden_size = 768;
     size_t num_layers = 12;
@@ -61,19 +65,27 @@ struct CoreConfig {
     int window_size = 4096;
 
     bool use_gpu = false;
-    float holdout_percentage = 0.0f;
+	bool silent_mode = false;
+	float holdout_percentage = 0.0f;
+	bool autosave = false;
+	float observe_scale = 0.05f;
+	std::string autosave_path;
+
+	std::vector<std::pair<std::string, double>> set_params;
 };
 
 struct ModelSO {
     void* handle = nullptr;
     void (*init)(int,int,int,int,int,int,int,int);
-    float (*train_step)(const int*,const int*,int,float, ModelMetrics*);
+    float (*train_step)(const int*,const int*,const int*,int,float, ModelMetrics*);
+    void (*observe)(const int*,const int*,const int*,int,float, ModelMetrics*);
     int (*generate)(const int*,int,int*,int,float,float);
     void (*save)(const char*);
     void (*load)(const char*);
     size_t (*get_tokenizer_size)();
     void (*get_tokenizer_data)(char*, size_t);
     void (*load_holdout)(const char*);
+    void (*set_config)(const char*, double);
 };
 
 class StreamingDataset {
@@ -103,7 +115,7 @@ private:
     size_t parquet_row_idx_ = 0;
 
     std::string extract_next_json_object();
-    size_t parse_offset_ = 0; // ИСПРАВЛЕНИЕ: Убрали O(N^2) substr
+    size_t parse_offset_ = 0;
 
     bool open_next_file();
     bool detect_keys_for_current_file();
@@ -124,11 +136,15 @@ public:
     int vocab_size() const { return static_cast<int>(encoder_.size()); }
 
 private:
+    static constexpr size_t CACHE_LIMIT = 4096;
+
     std::unordered_map<std::string, int> encoder_;
     std::unordered_map<int, std::string> decoder_;
     std::vector<std::pair<std::string, std::string>> merges_;
     std::unordered_map<std::string, std::vector<std::string>> cache_;
+    std::unordered_map<uint64_t, int> merge_target_;
 
+    void rebuild_merge_target();
     std::vector<std::string> bpe(const std::string& token);
     std::vector<std::string> get_pairs(const std::vector<std::string>& word) const;
 };
@@ -151,10 +167,12 @@ private:
 
     static std::atomic<bool> interrupted_;
     static void signal_handler(int);
+    bool failed_ = false;
 
     bool load_model_so(const std::string& path);
     bool load_plugin();
     bool prepare_tokenizer();
+    void apply_so_config();
     void train();
     void chat();
 };

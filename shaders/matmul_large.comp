@@ -13,8 +13,8 @@ layout(push_constant) uniform Params {
     uint transB;
 };
 
-shared float As[16][16];
-shared float Bs[16][16];
+shared float As[16][17];
+shared float Bs[16][17];
 
 void main() {
     uint row = gl_GlobalInvocationID.y;

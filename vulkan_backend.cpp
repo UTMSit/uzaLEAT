@@ -15,6 +15,10 @@ uzagpt::VulkanBackend* g_vk_global = nullptr;
 
 namespace uzagpt {
 
+static std::vector<GPUBuffer*> g_deferred_frees;
+static std::mutex g_deferred_frees_mutex;
+
+
 static std::vector<uint32_t> load_spirv_file(const char* path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file.is_open()) {
@@ -108,6 +112,8 @@ bool VulkanBackend::init(const GPUConfig& cfg) {
     allocate_buffer_pool();
     allocate_staging_buffer();
 
+    dummy_buffer_ = allocate_buffer(16, true);
+
     print_device_info();
     return true;
 }
@@ -115,6 +121,21 @@ bool VulkanBackend::init(const GPUConfig& cfg) {
 void VulkanBackend::shutdown() {
     if (device_ == VK_NULL_HANDLE) return;
     vkDeviceWaitIdle(device_);
+
+    release_active_descriptor_sets();
+
+    if (dummy_buffer_) {
+        free_buffer(dummy_buffer_);
+        dummy_buffer_ = nullptr;
+    }
+
+    for (auto& kv : dynamic_pipelines_) {
+        if (kv.second != VK_NULL_HANDLE) {
+            vkDestroyPipeline(device_, kv.second, nullptr);
+        }
+    }
+
+    dynamic_pipelines_.clear();
 
     for (auto& entry : buffer_pool_) {
         if (entry.buffer.buffer != VK_NULL_HANDLE) {
@@ -322,9 +343,11 @@ void VulkanBackend::create_command_pools() {
     vkCreateFence(device_, &fenceInfo, nullptr, &transfer_fence_);
 }
 
+static constexpr uint32_t MAX_DESCRIPTOR_BUFFERS = 16;
+
 void VulkanBackend::create_descriptor_layout() {
-    VkDescriptorSetLayoutBinding bindings[6];
-    for (uint32_t i = 0; i < 6; i++) {
+    VkDescriptorSetLayoutBinding bindings[MAX_DESCRIPTOR_BUFFERS];
+    for (uint32_t i = 0; i < MAX_DESCRIPTOR_BUFFERS; i++) {
         bindings[i] = {};
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -334,17 +357,19 @@ void VulkanBackend::create_descriptor_layout() {
 
     VkDescriptorSetLayoutCreateInfo layoutInfo = {};
     layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-    layoutInfo.bindingCount = 6;
+    layoutInfo.bindingCount = MAX_DESCRIPTOR_BUFFERS;
     layoutInfo.pBindings = bindings;
 
-    vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr, &desc_layout_);
+    if (vkCreateDescriptorSetLayout(device_, &layoutInfo, nullptr, &desc_layout_) != VK_SUCCESS) {
+        throw std::runtime_error("Vulkan: vkCreateDescriptorSetLayout failed");
+    }
 }
 
 void VulkanBackend::create_pipeline_layout() {
     VkPushConstantRange pushRange = {};
     pushRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
     pushRange.offset = 0;
-    pushRange.size = 5 * sizeof(uint32_t);
+    pushRange.size = PUSH_CONSTANT_BYTES;
 
     VkPipelineLayoutCreateInfo layoutInfo = {};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
@@ -353,13 +378,15 @@ void VulkanBackend::create_pipeline_layout() {
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pushRange;
 
-    vkCreatePipelineLayout(device_, &layoutInfo, nullptr, &pipeline_layout_);
+    if (vkCreatePipelineLayout(device_, &layoutInfo, nullptr, &pipeline_layout_) != VK_SUCCESS) {
+        throw std::runtime_error("Vulkan: vkCreatePipelineLayout failed");
+    }
 
     uint32_t maxSets = config_.max_buffers > 0 ? config_.max_buffers : 256;
 
     VkDescriptorPoolSize poolSize = {};
     poolSize.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSize.descriptorCount = maxSets * 6;
+    poolSize.descriptorCount = maxSets * MAX_DESCRIPTOR_BUFFERS;
 
     VkDescriptorPoolCreateInfo poolInfo = {};
     poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -367,10 +394,8 @@ void VulkanBackend::create_pipeline_layout() {
     poolInfo.poolSizeCount = 1;
     poolInfo.pPoolSizes = &poolSize;
 
-    VkResult result = vkCreateDescriptorPool(device_, &poolInfo, nullptr, &desc_pool_);
-    if (result != VK_SUCCESS) {
-        std::cerr << "VulkanBackend: Failed to create descriptor pool with " << maxSets << " sets" << std::endl;
-        return;
+    if (vkCreateDescriptorPool(device_, &poolInfo, nullptr, &desc_pool_) != VK_SUCCESS) {
+        throw std::runtime_error("Vulkan: vkCreateDescriptorPool failed");
     }
 
     desc_slots_.resize(maxSets);
@@ -382,12 +407,14 @@ void VulkanBackend::create_pipeline_layout() {
     allocInfo.descriptorSetCount = maxSets;
     allocInfo.pSetLayouts = layouts.data();
 
-    std::vector<VkDescriptorSet> sets(maxSets);
-    vkAllocateDescriptorSets(device_, &allocInfo, sets.data());
+    std::vector<VkDescriptorSet> sets(maxSets, VK_NULL_HANDLE);
+    if (vkAllocateDescriptorSets(device_, &allocInfo, sets.data()) != VK_SUCCESS) {
+        throw std::runtime_error("Vulkan: vkAllocateDescriptorSets failed");
+    }
 
     for (uint32_t i = 0; i < maxSets; i++) {
         desc_slots_[i].set = sets[i];
-        desc_slots_[i].buffer_infos.assign(6, {});
+        desc_slots_[i].buffer_infos.assign(MAX_DESCRIPTOR_BUFFERS, {});
         desc_slots_[i].in_use = false;
     }
 }
@@ -436,13 +463,14 @@ bool VulkanBackend::load_shaders_from_files() {
 }
 
 bool VulkanBackend::compile_shaders_runtime() {
-    system("mkdir -p shaders");
+    if (system("mkdir -p shaders") != 0) {
+        std::cerr << "VulkanBackend: cannot create shaders directory" << std::endl;
+        return false;
+    }
 
-    const char* shaders[] = {
+    static const char* shaders[] = {
         "matmul_small", "matmul_medium", "matmul_large",
-        "softmax", "wkv", "gelu", "sigmoid", "rms_norm", "ew_mul", "ew_add",
-        "matmul_fp16_large", "softmax_subgroup", "wkv_fp16",
-        "rms_norm_subgroup", "gelu_fp16", "matmul_small_vec4"
+        "softmax", "wkv", "gelu", "sigmoid", "rms_norm", "ew_mul", "ew_add"
     };
 
     bool all_compiled = true;
@@ -451,20 +479,17 @@ bool VulkanBackend::compile_shaders_runtime() {
         cmd += name;
         cmd += ".comp -o shaders/";
         cmd += name;
-        cmd += ".spv 2>/dev/null";
+        cmd += ".spv";
+        if (system(cmd.c_str()) == 0) continue;
 
-        int ret = system(cmd.c_str());
-        if (ret != 0) {
-            std::string fallback = "glslc -O -fshader-stage=compute shaders/";
-            fallback += name;
-            fallback += ".comp -o shaders/";
-            fallback += name;
-            fallback += ".spv 2>/dev/null";
-            int ret2 = system(fallback.c_str());
-            if (ret2 != 0) {
-                std::cerr << "VulkanBackend: Failed to compile shader: " << name << std::endl;
-                all_compiled = false;
-            }
+        std::string fallback = "glslc -O -fshader-stage=compute shaders/";
+        fallback += name;
+        fallback += ".comp -o shaders/";
+        fallback += name;
+        fallback += ".spv";
+        if (system(fallback.c_str()) != 0) {
+            std::cerr << "VulkanBackend: failed to compile shader: " << name << std::endl;
+            all_compiled = false;
         }
     }
     return all_compiled;
@@ -551,52 +576,83 @@ bool VulkanBackend::create_all_pipelines() {
     return ok;
 }
 
-void VulkanBackend::allocate_buffer_pool() {
+VkDeviceSize VulkanBackend::pool_slot_size() const {
+    uint32_t slots = config_.max_buffers > 0 ? config_.max_buffers : 256;
     VkDeviceSize poolSize = static_cast<VkDeviceSize>(config_.buffer_pool_size_mb) * 1024 * 1024;
-    VkDeviceSize perBuffer = poolSize / config_.max_buffers;
+    VkDeviceSize perBuffer = poolSize / slots;
     if (perBuffer < 65536) perBuffer = 65536;
     if (perBuffer > 256 * 1024 * 1024) perBuffer = 256 * 1024 * 1024;
+    return perBuffer;
+}
 
+void VulkanBackend::allocate_buffer_pool() {
+    for (auto& entry : buffer_pool_) {
+        if (entry.buffer.buffer != VK_NULL_HANDLE) vkDestroyBuffer(device_, entry.buffer.buffer, nullptr);
+        if (entry.buffer.memory != VK_NULL_HANDLE) vkFreeMemory(device_, entry.buffer.memory, nullptr);
+    }
     buffer_pool_.clear();
-    for (uint32_t i = 0; i < config_.max_buffers; i++) {
-        buffer_pool_.emplace_back();
-        PoolEntry& entry = buffer_pool_.back();
-        GPUBuffer& buf = entry.buffer;
-        buf.size = perBuffer;
-        buf.is_device_local = true;
-        buf.is_persistent = false;
-        buf.mapped = nullptr;
-        entry.free = true;
+    free_list_.clear();
+    pool_total_ = 0;
+    pool_used_ = 0;
 
-        free_list_.push_back(&entry);
+    const VkDeviceSize perBuffer = pool_slot_size();
+    const uint32_t slots = config_.max_buffers > 0 ? config_.max_buffers : 256;
+
+    for (uint32_t i = 0; i < slots; i++) {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
 
         VkBufferCreateInfo bufferInfo = {};
         bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         bufferInfo.size = perBuffer;
         bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                           VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                           VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                           VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
         bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-        if (vkCreateBuffer(device_, &bufferInfo, nullptr, &buf.buffer) != VK_SUCCESS) {
-            std::cerr << "VulkanBackend: Failed to allocate pool buffer " << i << std::endl;
-            continue;
+        if (vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) {
+            std::cerr << "VulkanBackend: pool buffer creation stopped at slot " << i << std::endl;
+            break;
         }
 
         VkMemoryRequirements memReqs;
-        vkGetBufferMemoryRequirements(device_, buf.buffer, &memReqs);
+        vkGetBufferMemoryRequirements(device_, buffer, &memReqs);
+
         VkMemoryAllocateInfo allocInfo = {};
         allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
         allocInfo.allocationSize = memReqs.size;
         allocInfo.memoryTypeIndex = find_memory_type(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
 
-        if (vkAllocateMemory(device_, &allocInfo, nullptr, &buf.memory) != VK_SUCCESS) {
-            std::cerr << "VulkanBackend: Failed to allocate pool memory " << i << std::endl;
-            vkDestroyBuffer(device_, buf.buffer, nullptr);
-            buf.buffer = VK_NULL_HANDLE;
-            continue;
+        if (vkAllocateMemory(device_, &allocInfo, nullptr, &memory) != VK_SUCCESS) {
+            std::cerr << "VulkanBackend: pool memory allocation stopped at slot " << i << std::endl;
+            vkDestroyBuffer(device_, buffer, nullptr);
+            break;
         }
-        vkBindBufferMemory(device_, buf.buffer, buf.memory, 0);
+
+        if (vkBindBufferMemory(device_, buffer, memory, 0) != VK_SUCCESS) {
+            vkDestroyBuffer(device_, buffer, nullptr);
+            vkFreeMemory(device_, memory, nullptr);
+            std::cerr << "VulkanBackend: pool bind failed at slot " << i << std::endl;
+            break;
+        }
+
+        buffer_pool_.emplace_back();
+        PoolEntry& entry = buffer_pool_.back();
+        entry.buffer.buffer = buffer;
+        entry.buffer.memory = memory;
+        entry.buffer.size = perBuffer;
+        entry.buffer.mapped = nullptr;
+        entry.buffer.is_device_local = true;
+        entry.buffer.is_persistent = false;
+        entry.free = true;
+
+        free_list_.push_back(&entry);
+        pool_total_ += perBuffer;
+    }
+
+    if (free_list_.empty()) {
+        throw std::runtime_error("Vulkan: buffer pool allocation failed");
     }
 }
 
@@ -642,54 +698,10 @@ void VulkanBackend::allocate_staging_buffer() {
 GPUBuffer* VulkanBackend::allocate_buffer(size_t size, bool persistent) {
     std::lock_guard<std::mutex> lock(pool_mutex_);
 
-    VkDeviceSize perBuffer = (static_cast<VkDeviceSize>(config_.buffer_pool_size_mb) * 1024 * 1024) / config_.max_buffers;
+    const VkDeviceSize perBuffer = pool_slot_size();
+    const VkDeviceSize needed = size > 0 ? static_cast<VkDeviceSize>(size) : 1;
 
-    if (size > perBuffer) {
-        buffer_pool_.emplace_back();
-        PoolEntry& entry = buffer_pool_.back();
-        GPUBuffer& buf = entry.buffer;
-        buf.size = size;
-        buf.is_device_local = true;
-        buf.is_persistent = persistent;
-        buf.mapped = nullptr;
-
-        VkBufferCreateInfo bufferInfo = {};
-        bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-        bufferInfo.size = size;
-        bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                           VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                           VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-
-        if (vkCreateBuffer(device_, &bufferInfo, nullptr, &buf.buffer) != VK_SUCCESS) {
-            std::cerr << "\n\033[31m[Vulkan FATAL] OOM: Failed to create buffer of size " << size / (1024*1024) << " MB.\033[0m\n";
-            buffer_pool_.pop_back();
-            throw std::runtime_error("Vulkan OOM: vkCreateBuffer failed");
-        }
-
-        VkMemoryRequirements memReqs;
-        vkGetBufferMemoryRequirements(device_, buf.buffer, &memReqs);
-
-        VkMemoryAllocateInfo allocInfo = {};
-        allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-        allocInfo.allocationSize = memReqs.size;
-        allocInfo.memoryTypeIndex = find_memory_type(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-        if (vkAllocateMemory(device_, &allocInfo, nullptr, &buf.memory) != VK_SUCCESS) {
-            std::cerr << "\n\033[31m[Vulkan FATAL] OOM: Failed to allocate " << allocInfo.allocationSize / (1024*1024) << " MB of VRAM.\033[0m\n";
-            vkDestroyBuffer(device_, buf.buffer, nullptr);
-            buffer_pool_.pop_back();
-            throw std::runtime_error("Vulkan OOM: vkAllocateMemory failed");
-        }
-
-        vkBindBufferMemory(device_, buf.buffer, buf.memory, 0);
-        entry.free = false;
-        pool_total_ += size;
-        pool_used_ += size;
-        return &entry.buffer;
-    }
-
-    if (!free_list_.empty()) {
+    if (needed <= perBuffer && !free_list_.empty()) {
         PoolEntry* entry = free_list_.back();
         free_list_.pop_back();
         entry->free = false;
@@ -698,35 +710,100 @@ GPUBuffer* VulkanBackend::allocate_buffer(size_t size, bool persistent) {
         return &entry->buffer;
     }
 
-    std::cerr << "\n\033[31m[Vulkan FATAL] Buffer pool exhausted!\033[0m\n";
-    throw std::runtime_error("Vulkan OOM: Buffer pool exhausted");
+    const VkDeviceSize allocSize = (needed <= perBuffer) ? perBuffer : needed;
+
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+
+    VkBufferCreateInfo bufferInfo = {};
+    bufferInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bufferInfo.size = allocSize;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                       VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                       VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    if (vkCreateBuffer(device_, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) {
+        throw std::runtime_error("Vulkan OOM: vkCreateBuffer failed for " + std::to_string(allocSize) + " bytes");
+    }
+
+    VkMemoryRequirements memReqs;
+    vkGetBufferMemoryRequirements(device_, buffer, &memReqs);
+
+    VkMemoryAllocateInfo allocInfo = {};
+    allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    allocInfo.allocationSize = memReqs.size;
+    allocInfo.memoryTypeIndex = find_memory_type(memReqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+
+    if (vkAllocateMemory(device_, &allocInfo, nullptr, &memory) != VK_SUCCESS) {
+        vkDestroyBuffer(device_, buffer, nullptr);
+        throw std::runtime_error("Vulkan OOM: vkAllocateMemory failed for " + std::to_string(allocSize) + " bytes");
+    }
+
+    if (vkBindBufferMemory(device_, buffer, memory, 0) != VK_SUCCESS) {
+        vkDestroyBuffer(device_, buffer, nullptr);
+        vkFreeMemory(device_, memory, nullptr);
+        throw std::runtime_error("Vulkan: vkBindBufferMemory failed");
+    }
+
+    buffer_pool_.emplace_back();
+    PoolEntry& entry = buffer_pool_.back();
+    entry.buffer.buffer = buffer;
+    entry.buffer.memory = memory;
+    entry.buffer.size = allocSize;
+    entry.buffer.mapped = nullptr;
+    entry.buffer.is_device_local = true;
+    entry.buffer.is_persistent = persistent;
+    entry.free = false;
+
+    pool_total_ += allocSize;
+    pool_used_ += allocSize;
+    return &entry.buffer;
 }
 
 void VulkanBackend::free_buffer(GPUBuffer* buf) {
     if (!buf) return;
+
+    if (batch_open_) {
+        std::lock_guard<std::mutex> dlock(g_deferred_frees_mutex);
+        g_deferred_frees.push_back(buf);
+        return;
+    }
+
     std::lock_guard<std::mutex> lock(pool_mutex_);
-    VkDeviceSize perBuffer = (static_cast<VkDeviceSize>(config_.buffer_pool_size_mb) * 1024 * 1024) / config_.max_buffers;
+    const VkDeviceSize perBuffer = pool_slot_size();
 
     for (auto it = buffer_pool_.begin(); it != buffer_pool_.end(); ++it) {
-        if (&it->buffer == buf) {
-            if (buf->size > perBuffer) {
-                vkDestroyBuffer(device_, buf->buffer, nullptr);
-                vkFreeMemory(device_, buf->memory, nullptr);
-                pool_total_ -= buf->size;
-                pool_used_ -= buf->size;
-                buffer_pool_.erase(it);
-            } else {
-                it->free = true;
-                free_list_.push_back(&*it);
-                pool_used_ -= buf->size;
-            }
-            return;
+        if (&it->buffer != buf) continue;
+
+        if (buf->size > perBuffer) {
+            vkDestroyBuffer(device_, buf->buffer, nullptr);
+            vkFreeMemory(device_, buf->memory, nullptr);
+            pool_total_ -= buf->size;
+            pool_used_ -= buf->size;
+            buffer_pool_.erase(it);
+        } else {
+            if (it->free) return;
+            it->free = true;
+            free_list_.push_back(&*it);
+            pool_used_ -= buf->size;
         }
+        return;
     }
 }
 
 void VulkanBackend::upload_to_buffer(GPUBuffer* dst, const void* src, size_t size) {
     if (!dst || !src || size == 0) return;
+    if (dst->buffer == VK_NULL_HANDLE) {
+        throw std::runtime_error("Vulkan: upload to invalid buffer");
+    }
+    if (size > dst->size) {
+        throw std::runtime_error("Vulkan: upload exceeds buffer size");
+    }
+    if (!staging_buffer_.mapped) {
+        throw std::runtime_error("Vulkan: staging buffer is not mapped");
+    }
 
     if (batch_open_) end_batch();
 
@@ -740,28 +817,49 @@ void VulkanBackend::upload_to_buffer(GPUBuffer* dst, const void* src, size_t siz
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-        vkResetFences(device_, 1, &batch_fence_);
-        vkResetCommandBuffer(current_cmd_, 0);
-        vkBeginCommandBuffer(current_cmd_, &beginInfo);
+        if (vkResetCommandBuffer(current_cmd_, 0) != VK_SUCCESS ||
+            vkBeginCommandBuffer(current_cmd_, &beginInfo) != VK_SUCCESS) {
+            throw std::runtime_error("Vulkan: upload command buffer begin failed");
+        }
+
         VkBufferCopy copyRegion = {};
         copyRegion.srcOffset = 0;
         copyRegion.dstOffset = offset;
         copyRegion.size = chunk;
         vkCmdCopyBuffer(current_cmd_, staging_buffer_.buffer, dst->buffer, 1, &copyRegion);
-        vkEndCommandBuffer(current_cmd_);
+
+        if (vkEndCommandBuffer(current_cmd_) != VK_SUCCESS) {
+            throw std::runtime_error("Vulkan: upload command buffer end failed");
+        }
+
         VkSubmitInfo submitInfo = {};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &current_cmd_;
-        vkQueueSubmit(compute_queue_, 1, &submitInfo, batch_fence_);
-        vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX);
+
+        if (vkResetFences(device_, 1, &batch_fence_) != VK_SUCCESS ||
+            vkQueueSubmit(compute_queue_, 1, &submitInfo, batch_fence_) != VK_SUCCESS ||
+            vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            throw std::runtime_error("Vulkan: upload submit failed");
+        }
 
         offset += chunk;
     }
+
+    vkResetCommandBuffer(current_cmd_, 0);
 }
 
 void VulkanBackend::download_from_buffer(void* dst, GPUBuffer* src, size_t size) {
     if (!dst || !src || size == 0) return;
+    if (src->buffer == VK_NULL_HANDLE) {
+        throw std::runtime_error("Vulkan: download from invalid buffer");
+    }
+    if (size > src->size) {
+        throw std::runtime_error("Vulkan: download exceeds buffer size");
+    }
+    if (!staging_buffer_.mapped) {
+        throw std::runtime_error("Vulkan: staging buffer is not mapped");
+    }
 
     if (batch_open_) end_batch();
 
@@ -773,45 +871,83 @@ void VulkanBackend::download_from_buffer(void* dst, GPUBuffer* src, size_t size)
         beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 
-        vkResetFences(device_, 1, &batch_fence_);
-        vkResetCommandBuffer(current_cmd_, 0);
-        vkBeginCommandBuffer(current_cmd_, &beginInfo);
+        if (vkResetCommandBuffer(current_cmd_, 0) != VK_SUCCESS ||
+            vkBeginCommandBuffer(current_cmd_, &beginInfo) != VK_SUCCESS) {
+            throw std::runtime_error("Vulkan: download command buffer begin failed");
+        }
+
         VkBufferCopy copyRegion = {};
         copyRegion.srcOffset = offset;
         copyRegion.dstOffset = 0;
         copyRegion.size = chunk;
         vkCmdCopyBuffer(current_cmd_, src->buffer, staging_buffer_.buffer, 1, &copyRegion);
-        vkEndCommandBuffer(current_cmd_);
+
+        if (vkEndCommandBuffer(current_cmd_) != VK_SUCCESS) {
+            throw std::runtime_error("Vulkan: download command buffer end failed");
+        }
+
         VkSubmitInfo submitInfo = {};
         submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
         submitInfo.commandBufferCount = 1;
         submitInfo.pCommandBuffers = &current_cmd_;
-        vkQueueSubmit(compute_queue_, 1, &submitInfo, batch_fence_);
-        vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX);
+
+        if (vkResetFences(device_, 1, &batch_fence_) != VK_SUCCESS ||
+            vkQueueSubmit(compute_queue_, 1, &submitInfo, batch_fence_) != VK_SUCCESS ||
+            vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+            throw std::runtime_error("Vulkan: download submit failed");
+        }
 
         memcpy(static_cast<char*>(dst) + offset, staging_buffer_.mapped, chunk);
-
         offset += chunk;
     }
+
     vkResetCommandBuffer(current_cmd_, 0);
 }
 
 void VulkanBackend::upload_to_buffer_batched(GPUBuffer* dst, const void* src, size_t size) {
-    if (!dst || !src || size == 0) return;
-    if (size > staging_buffer_.size) return;
+    if (!dst || !src || size == 0) {
+        return;
+    }
+
+    if (size > staging_buffer_.size) {
+        throw std::runtime_error("Vulkan staging upload is too large");
+    }
+
     ensure_batch_open();
-    memcpy(staging_buffer_.mapped, src, size);
+
+    if (staging_used_ + size > staging_buffer_.size) {
+        throw std::runtime_error("Vulkan staging overflow in upload");
+    }
+
+    size_t offset = staging_used_;
+    staging_used_ += size;
+
+    memcpy(static_cast<char*>(staging_buffer_.mapped) + offset, src, size);
+
     VkBufferCopy r = {};
+    r.srcOffset = offset;
+    r.dstOffset = 0;
     r.size = size;
+
     vkCmdCopyBuffer(current_cmd_, staging_buffer_.buffer, dst->buffer, 1, &r);
+
     VkBufferMemoryBarrier b = {};
     b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
     b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
     b.buffer = dst->buffer;
+    b.offset = 0;
     b.size = size;
-    vkCmdPipelineBarrier(current_cmd_, VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &b, 0, nullptr);
+
+    vkCmdPipelineBarrier(
+        current_cmd_,
+        VK_PIPELINE_STAGE_TRANSFER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0,
+        0, nullptr,
+        1, &b,
+        0, nullptr
+    );
 }
 
 void VulkanBackend::download_from_buffer_batched(void* dst, GPUBuffer* src, size_t size) {
@@ -862,9 +998,17 @@ void VulkanBackend::begin_batch() {
 }
 
 void VulkanBackend::end_batch() {
-    if (!batch_open_) return;
+    if (!batch_open_) {
+        return;
+    }
 
-    vkEndCommandBuffer(current_cmd_);
+    VkResult end_result = vkEndCommandBuffer(current_cmd_);
+
+    if (end_result != VK_SUCCESS) {
+        release_active_descriptor_sets();
+        batch_open_ = false;
+        throw std::runtime_error("Vulkan vkEndCommandBuffer failed");
+    }
 
     VkSubmitInfo submitInfo = {};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -872,28 +1016,55 @@ void VulkanBackend::end_batch() {
     submitInfo.pCommandBuffers = &current_cmd_;
 
     vkResetFences(device_, 1, &batch_fence_);
+
     VkResult result = vkQueueSubmit(compute_queue_, 1, &submitInfo, batch_fence_);
+
     if (result != VK_SUCCESS) {
-        std::cerr << "VulkanBackend: vkQueueSubmit failed" << std::endl;
-        return;
+        release_active_descriptor_sets();
+        batch_open_ = false;
+        throw std::runtime_error("Vulkan vkQueueSubmit failed");
     }
 
     result = vkWaitForFences(device_, 1, &batch_fence_, VK_TRUE, UINT64_MAX);
+
     if (result != VK_SUCCESS) {
-        std::cerr << "VulkanBackend: vkWaitForFences failed" << std::endl;
-        return;
+        release_active_descriptor_sets();
+        batch_open_ = false;
+        throw std::runtime_error("Vulkan vkWaitForFences failed");
     }
 
     for (auto& dl : pending_downloads_) {
         if (dl.dst) {
-            memcpy(dl.dst, (char*)staging_buffer_.mapped + dl.offset, dl.size);
+            memcpy(
+                dl.dst,
+                static_cast<char*>(staging_buffer_.mapped) + dl.offset,
+                dl.size
+            );
         }
     }
+
     pending_downloads_.clear();
+
+    release_active_descriptor_sets();
+
     staging_used_ = 0;
 
     vkResetCommandBuffer(current_cmd_, 0);
+
     batch_open_ = false;
+
+    {
+        std::vector<GPUBuffer*> frees;
+
+        {
+            std::lock_guard<std::mutex> dlock(g_deferred_frees_mutex);
+            frees.swap(g_deferred_frees);
+        }
+
+        for (auto* db : frees) {
+            free_buffer(db);
+        }
+    }
 }
 
 void VulkanBackend::flush() {
@@ -901,35 +1072,58 @@ void VulkanBackend::flush() {
 }
 
 DescriptorSetSlot* VulkanBackend::allocate_descriptor_set(const std::vector<GPUBuffer*>& buffers) {
-    std::lock_guard<std::mutex> lock(desc_mutex_);
+    if (buffers.size() > MAX_DESCRIPTOR_BUFFERS) {
+        throw std::runtime_error("Vulkan descriptor set supports maximum " +
+                                 std::to_string(MAX_DESCRIPTOR_BUFFERS) + " buffers");
+    }
 
-    for (auto& slot : desc_slots_) {
-        if (!slot.in_use) {
-            slot.in_use = true;
+    if (!dummy_buffer_) {
+        throw std::runtime_error("Vulkan dummy buffer is not ready");
+    }
 
-            for (size_t i = 0; i < buffers.size() && i < 6; i++) {
-                slot.buffer_infos[i] = {};
-                slot.buffer_infos[i].buffer = buffers[i]->buffer;
-                slot.buffer_infos[i].offset = 0;
-                slot.buffer_infos[i].range = VK_WHOLE_SIZE;
-
-                VkWriteDescriptorSet write = {};
-                write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                write.dstSet = slot.set;
-                write.dstBinding = static_cast<uint32_t>(i);
-                write.dstArrayElement = 0;
-                write.descriptorCount = 1;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                write.pBufferInfo = &slot.buffer_infos[i];
-
-                vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
-            }
-
-            return &slot;
+    for (GPUBuffer* b : buffers) {
+        if (!b || b->buffer == VK_NULL_HANDLE) {
+            throw std::runtime_error("Vulkan descriptor buffer is invalid");
         }
     }
 
-    return nullptr;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        {
+            std::lock_guard<std::mutex> lock(desc_mutex_);
+
+            for (auto& slot : desc_slots_) {
+                if (slot.in_use) continue;
+                slot.in_use = true;
+
+                VkWriteDescriptorSet writes[MAX_DESCRIPTOR_BUFFERS];
+                for (uint32_t i = 0; i < MAX_DESCRIPTOR_BUFFERS; ++i) {
+                    slot.buffer_infos[i] = {};
+                    slot.buffer_infos[i].buffer =
+                        (i < buffers.size()) ? buffers[i]->buffer : dummy_buffer_->buffer;
+                    slot.buffer_infos[i].offset = 0;
+                    slot.buffer_infos[i].range = VK_WHOLE_SIZE;
+
+                    writes[i] = {};
+                    writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[i].dstSet = slot.set;
+                    writes[i].dstBinding = i;
+                    writes[i].dstArrayElement = 0;
+                    writes[i].descriptorCount = 1;
+                    writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    writes[i].pBufferInfo = &slot.buffer_infos[i];
+                }
+
+                vkUpdateDescriptorSets(device_, MAX_DESCRIPTOR_BUFFERS, writes, 0, nullptr);
+                return &slot;
+            }
+        }
+
+        flush();
+        release_active_descriptor_sets();
+        ensure_batch_open();
+    }
+
+    throw std::runtime_error("Vulkan descriptor set pool exhausted");
 }
 
 void VulkanBackend::free_descriptor_set(DescriptorSetSlot* slot) {
@@ -962,7 +1156,7 @@ void VulkanBackend::matmul(GPUBuffer* A, GPUBuffer* B, GPUBuffer* C,
 
     std::vector<GPUBuffer*> bufs = {A, B, C};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -973,8 +1167,8 @@ void VulkanBackend::matmul(GPUBuffer* A, GPUBuffer* B, GPUBuffer* C,
                        0, sizeof(push), push);
 
     vkCmdDispatch(current_cmd_, wg_x, wg_y, 1);
-
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+    barrier_compute_to_compute();
 }
 
 void VulkanBackend::softmax(GPUBuffer* input, GPUBuffer* output,
@@ -983,7 +1177,7 @@ void VulkanBackend::softmax(GPUBuffer* input, GPUBuffer* output,
 
     std::vector<GPUBuffer*> bufs = {input, output};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, softmax_pipeline_);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -993,10 +1187,11 @@ void VulkanBackend::softmax(GPUBuffer* input, GPUBuffer* output,
     vkCmdPushConstants(current_cmd_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
                        0, sizeof(push), push);
 
-    // Диспатчим 1 воркгруппу по X и 'rows' воркгрупп по Y
     vkCmdDispatch(current_cmd_, 1, rows, 1);
+    barrier_compute_to_compute();
 
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+barrier_compute_to_compute();
 }
 
 void VulkanBackend::wkv(GPUBuffer* k, GPUBuffer* v, GPUBuffer* state,
@@ -1006,7 +1201,7 @@ void VulkanBackend::wkv(GPUBuffer* k, GPUBuffer* v, GPUBuffer* state,
 
     std::vector<GPUBuffer*> bufs = {k, v, state, out, decay, first};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, wkv_pipeline_);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1018,8 +1213,10 @@ void VulkanBackend::wkv(GPUBuffer* k, GPUBuffer* v, GPUBuffer* state,
 
     uint32_t groups = (n_embd + 255) / 256;
     vkCmdDispatch(current_cmd_, groups, 1, 1);
+    barrier_compute_to_compute();
 
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+barrier_compute_to_compute();
 }
 
 void VulkanBackend::gelu(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
@@ -1027,7 +1224,7 @@ void VulkanBackend::gelu(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
 
     std::vector<GPUBuffer*> bufs = {input, output};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, gelu_pipeline_);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1039,8 +1236,10 @@ void VulkanBackend::gelu(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
 
     uint32_t groups = (n + 255) / 256;
     vkCmdDispatch(current_cmd_, groups, 1, 1);
+    barrier_compute_to_compute();
 
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+barrier_compute_to_compute();
 }
 
 void VulkanBackend::sigmoid(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
@@ -1048,7 +1247,7 @@ void VulkanBackend::sigmoid(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
 
     std::vector<GPUBuffer*> bufs = {input, output};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, sigmoid_pipeline_);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1060,8 +1259,10 @@ void VulkanBackend::sigmoid(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
 
     uint32_t groups = (n + 255) / 256;
     vkCmdDispatch(current_cmd_, groups, 1, 1);
+    barrier_compute_to_compute();
 
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+barrier_compute_to_compute();
 }
 
 void VulkanBackend::rms_norm(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
@@ -1069,7 +1270,7 @@ void VulkanBackend::rms_norm(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
 
     std::vector<GPUBuffer*> bufs = {input, output};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, rms_norm_pipeline_);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1081,8 +1282,10 @@ void VulkanBackend::rms_norm(GPUBuffer* input, GPUBuffer* output, uint32_t n) {
 
     uint32_t groups = (n + 255) / 256;
     vkCmdDispatch(current_cmd_, groups, 1, 1);
+    barrier_compute_to_compute();
 
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+barrier_compute_to_compute();
 }
 
 void VulkanBackend::element_wise_mul(GPUBuffer* a, GPUBuffer* b, GPUBuffer* c, uint32_t n) {
@@ -1090,7 +1293,7 @@ void VulkanBackend::element_wise_mul(GPUBuffer* a, GPUBuffer* b, GPUBuffer* c, u
 
     std::vector<GPUBuffer*> bufs = {a, b, c};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, ew_mul_pipeline_);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1102,8 +1305,10 @@ void VulkanBackend::element_wise_mul(GPUBuffer* a, GPUBuffer* b, GPUBuffer* c, u
 
     uint32_t groups = (n + 255) / 256;
     vkCmdDispatch(current_cmd_, groups, 1, 1);
+    barrier_compute_to_compute();
 
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+barrier_compute_to_compute();
 }
 
 void VulkanBackend::element_wise_add(GPUBuffer* a, GPUBuffer* b, GPUBuffer* c, uint32_t n) {
@@ -1111,7 +1316,7 @@ void VulkanBackend::element_wise_add(GPUBuffer* a, GPUBuffer* b, GPUBuffer* c, u
 
     std::vector<GPUBuffer*> bufs = {a, b, c};
     DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
-    if (!slot) return;
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
 
     vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, ew_add_pipeline_);
     vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1123,8 +1328,10 @@ void VulkanBackend::element_wise_add(GPUBuffer* a, GPUBuffer* b, GPUBuffer* c, u
 
     uint32_t groups = (n + 255) / 256;
     vkCmdDispatch(current_cmd_, groups, 1, 1);
+    barrier_compute_to_compute();
 
-    free_descriptor_set(slot);
+    track_descriptor_set(slot);
+barrier_compute_to_compute();
 }
 
 uint32_t VulkanBackend::find_memory_type(uint32_t typeFilter, VkMemoryPropertyFlags properties) const {
@@ -1169,6 +1376,72 @@ void VulkanBackend::print_device_info() const {
 
 size_t VulkanBackend::get_memory_usage() const {
     return pool_used_ + staging_buffer_.size;
+}
+
+void VulkanBackend::track_descriptor_set(DescriptorSetSlot* slot) {
+    if (slot) {
+        active_desc_slots_.push_back(slot);
+    }
+}
+
+void VulkanBackend::release_active_descriptor_sets() {
+    for (auto* slot : active_desc_slots_) {
+        free_descriptor_set(slot);
+    }
+    active_desc_slots_.clear();
+}
+
+void VulkanBackend::barrier_compute_to_compute() {
+    VkMemoryBarrier mb = {};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+
+    vkCmdPipelineBarrier(
+        current_cmd_,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+        0,
+        1, &mb,
+        0, nullptr,
+        0, nullptr
+    );
+}
+
+void VulkanBackend::dispatch_dynamic(const std::string& name, const std::vector<GPUBuffer*>& bufs, const std::vector<uint32_t>& push, uint32_t wx, uint32_t wy, uint32_t wz) {
+    if (bufs.size() > MAX_DESCRIPTOR_BUFFERS) {
+        throw std::runtime_error("Vulkan: too many buffers for descriptor set in " + name);
+    }
+    if (push.size() * sizeof(uint32_t) > PUSH_CONSTANT_BYTES) {
+        throw std::runtime_error("Vulkan: push constant overflow in " + name);
+    }
+
+    auto it = dynamic_pipelines_.find(name);
+    if (it == dynamic_pipelines_.end()) {
+        std::string path = "shaders/" + name + ".spv";
+        auto spv = load_spirv_file(path.c_str());
+        if (spv.empty()) throw std::runtime_error("Shader not found: " + path);
+        VkShaderModule mod = create_shader_module(spv);
+        if (mod == VK_NULL_HANDLE) throw std::runtime_error("Vulkan: shader module creation failed for " + name);
+        VkPipeline pipe = create_compute_pipeline(mod);
+        vkDestroyShaderModule(device_, mod, nullptr);
+        if (pipe == VK_NULL_HANDLE) throw std::runtime_error("Vulkan: pipeline creation failed for " + name);
+        it = dynamic_pipelines_.emplace(name, pipe).first;
+    }
+
+    ensure_batch_open();
+    DescriptorSetSlot* slot = allocate_descriptor_set(bufs);
+    if (!slot) throw std::runtime_error("Vulkan descriptor allocation failed");
+
+    vkCmdBindPipeline(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, it->second);
+    vkCmdBindDescriptorSets(current_cmd_, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout_, 0, 1, &slot->set, 0, nullptr);
+    if (!push.empty()) {
+        vkCmdPushConstants(current_cmd_, pipeline_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                           static_cast<uint32_t>(push.size() * sizeof(uint32_t)), push.data());
+    }
+    vkCmdDispatch(current_cmd_, wx, wy, wz);
+    track_descriptor_set(slot);
+    barrier_compute_to_compute();
 }
 
 }

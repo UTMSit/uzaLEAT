@@ -14,12 +14,13 @@ void print_usage(const char* prog) {
               << "  --model-so FILE         .so model file (alternative to --plugin)\n"
               << "  --train                 Training mode\n"
               << "  --chat                  Chat mode\n"
+              << "  --plain                 Machine-readable chat (no ANSI/prompt; <<READY>> sentinel)\n"
               << "  --data PATH             Training data path\n"
               << "  --tokenizer FILE        Tokenizer file\n"
               << "  --model FILE            Model file (output/input GGUF)\n"
               << "  --hidden N              Hidden size (default 768)\n"
               << "  --layers N              Number of layers (default 12)\n"
-              << "  --context N             Context size (default 1024)\n"
+              << "  --context N             Context size (minimum 150000; below this is raised)\n"
               << "  --epochs N              Epochs (default 3)\n"
               << "  --lr F                  Learning rate (default 0.0001)\n"
               << "  --batch N               Batch size (default 8)\n"
@@ -32,9 +33,13 @@ void print_usage(const char* prog) {
               << "  --shuffle-buffer N      Shuffle buffer size (default 10000)\n"
               << "  --tt-rank N             TT rank (default 64)\n"
               << "  --proj-rank N           Random projection rank (default 64)\n"
-              << "  --update-interval N     Tokens between FLETTOHM updates (default 10000)\n"
+              << "  --update-interval N     Tokens between recurrent state updates (default 10000)\n"
               << "  --num-experts N         Number of MoE experts (default 6)\n"
               << "  --window-size N         Local window size (default 4096)\n"
+              << "  --silent                Minimal output (epoch, loss, samples only)\n"
+              << "  --autosave              Save model after each chat turn\n"
+              << "  --autosave-path PATH    Autosave target (default: --model or autosave.uleat)\n"
+              << "  --observe-scale F       Online learning rate scale in chat (default 0.05)\n"
               << "  --help                  Show this help\n";
     exit(0);
 }
@@ -53,6 +58,7 @@ int main(int argc, char* argv[]) {
         {"model-so",       required_argument, 0, 0},
         {"train",          no_argument,       0, 0},
         {"chat",           no_argument,       0, 0},
+        {"plain",          no_argument,       0, 0},
         {"data",           required_argument, 0, 0},
         {"tokenizer",      required_argument, 0, 0},
         {"model",          required_argument, 0, 0},
@@ -75,6 +81,10 @@ int main(int argc, char* argv[]) {
         {"num-experts",    required_argument, 0, 0},
         {"window-size",    required_argument, 0, 0},
         {"holdout-p",      required_argument, 0, 0},
+        {"autosave",       no_argument,       0, 0},
+        {"autosave-path",  required_argument, 0, 0},
+        {"observe-scale",  required_argument, 0, 0},
+        {"silent",         no_argument,       0, 0},
         {"help",           no_argument,       0, 'h'},
         {0,0,0,0}
     };
@@ -89,6 +99,7 @@ int main(int argc, char* argv[]) {
         else if (opt == "model-so")  config.model_so_path = optarg;
         else if (opt == "train")     config.train_mode = true;
         else if (opt == "chat")      config.chat_mode = true;
+        else if (opt == "plain")     config.plain_mode = true;
         else if (opt == "data")      config.data_path = optarg;
         else if (opt == "tokenizer") config.tokenizer_path = optarg;
         else if (opt == "model")     config.model_path = optarg;
@@ -111,7 +122,19 @@ int main(int argc, char* argv[]) {
         else if (opt == "num-experts")    config.num_experts = std::stoi(optarg);
         else if (opt == "window-size")    config.window_size = std::stoi(optarg);
         else if (opt == "holdout-p")      config.holdout_percentage = std::stof(optarg);
-        else if (opt == "help")      print_usage(argv[0]);
+        else if (opt == "autosave")       config.autosave = true;
+        else if (opt == "autosave-path")  config.autosave_path = optarg;
+        else if (opt == "observe-scale")  config.observe_scale = std::stof(optarg);
+        else if (opt == "silent")         config.silent_mode = true;
+    }
+
+    // Long-context is a hard floor for every mode. Checkpoint metadata cannot
+    // lower it later; the model plugin enforces the same floor after model_load.
+    const size_t min_context = 150000;
+    if (config.context_size < min_context) {
+        std::cerr << "[uzaLEAT] --context " << config.context_size
+                  << " is below the long-context floor; using " << min_context << "\n";
+        config.context_size = min_context;
     }
 
     if (!config.train_mode && !config.chat_mode) {

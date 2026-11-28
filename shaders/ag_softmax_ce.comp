@@ -1,0 +1,53 @@
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
+layout(set = 0, binding = 1) writeonly buffer DL { float dl[]; };
+layout(set = 0, binding = 2) buffer Loss { float loss[]; };
+layout(set = 0, binding = 3) writeonly buffer Probs { float probs[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint target;
+    float gscale;
+} p;
+
+shared float smax[256];
+shared float ssum[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+
+    float m = -3.0e38;
+    for (uint j = lid; j < p.n; j += 256u) m = max(m, logits[j]);
+    smax[lid] = m;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (lid < s) smax[lid] = max(smax[lid], smax[lid + s]);
+        barrier();
+    }
+    float mx = smax[0];
+
+    float acc = 0.0;
+    for (uint j = lid; j < p.n; j += 256u) acc += exp(logits[j] - mx);
+    ssum[lid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (lid < s) ssum[lid] += ssum[lid + s];
+        barrier();
+    }
+    float tot = max(ssum[0], 1e-20);
+    float inv = 1.0 / tot;
+
+    for (uint j = lid; j < p.n; j += 256u) {
+        float pv = exp(logits[j] - mx) * inv;
+        probs[j] = pv;
+        float t = (j == p.target) ? 1.0 : 0.0;
+        dl[j] = (pv - t) * p.gscale;
+    }
+
+    if (lid == 0u) {
+        uint t = min(p.target, p.n - 1u);
+        loss[0] += -(logits[t] - mx) + log(tot);
+    }
+}

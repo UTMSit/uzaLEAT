@@ -1,16 +1,46 @@
+# Build outputs (UMK names secret plugin targets, so keep it local too)
+UMK
 uzaLEAT
 uzaLEAT*
 *.o
 *.gutr
 *.bin
-slesa_flettohm.cpp
-evangelion.cpp
 *.so
 *.uleat
-*.txt
-*.bin
-*.jsonl
-*.log
+*.spv
+*.d
 shaders/*.spv
 .umk_cache
+
+# Secret project architectures and their plugin sources: local-only, never pushed.
+slesa_flettohm.cpp
+evangelion.cpp
 aeth_alpha.cpp
+aether_gamma.cpp
+*aether_gamma*
+*aeth_alpha*
+*eva_plugin*
+*slesa*
+*SLESA*
+*flettohm*
+*FLETTOHM*
+*evangelion*
+*EVANGELION*
+
+# Local training tree, CLI, sessions and private conversational data.
+from_scratch/
+agent_wand/
+agent_session.log*
+chat.jsonl
+data.jsonl
+corpus/
+raw/
+tokenizer.bin*
+tools/uleat_cli
+tools/uleat_cli.cpp
+tools/uleat_data
+
+# Local logs and generated datasets
+*.txt
+*.jsonl
+*.log

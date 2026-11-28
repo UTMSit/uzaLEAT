@@ -1,22 +1,18 @@
-// ============================================================================
-// shaders/extract_row.comp
-// Извлечение строки из матрицы
-// Workgroup: 256
-// ============================================================================
 #version 450
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer Mat { float mat_data[]; };
-layout(set = 0, binding = 1) writeonly buffer Out { float out_data[]; };
+layout(local_size_x = 256) in;
 
-layout(push_constant) uniform Params {
+layout(set = 0, binding = 0) buffer Src { float src[]; };
+layout(set = 0, binding = 1) buffer Dst { float dst[]; };
+
+layout(push_constant) uniform Push {
     uint row;
     uint cols;
-} pc;
+} p;
 
 void main() {
-    uint col = gl_GlobalInvocationID.x;
-    if (col >= pc.cols) return;
+    uint j = gl_GlobalInvocationID.x;
+    if (j >= p.cols) return;
 
-    out_data[col] = mat_data[pc.row * pc.cols + col];
+    dst[j] = src[p.row * p.cols + j];
 }
