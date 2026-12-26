@@ -1,0 +1,56 @@
+#version 450
+
+// Option-conditional binding readout (default off, WANDER_BIND_READOUT=1).
+// For each vocabulary token t, the score is the MAX over addressed query
+// positions p_j of the agreement between t and that span's continuation:
+// mean over k=1..win of <out[t], emb[inp[p_j+k]]>. Unlike the averaged
+// addressed state this preserves which matched span binds the value, so an
+// option naming the continuation of a specific matched span scores above a
+// role-swapped distractor sharing the same bag of tokens. Correlation only:
+// exact token identity and dot products, no target, no gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float out_emb[]; };
+layout(set = 0, binding = 3) buffer BestBuf { uint best_pos[]; };
+layout(set = 0, binding = 4) buffer LogitBuf { float logits[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint dim;
+    uint ctx_len;
+    uint query_len;
+    uint win;
+} pc;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.vocab) return;
+    uint obase = t * pc.dim;
+    float best = -1e30;
+    for (uint qi = 0u; qi < pc.query_len; ++qi) {
+        uint p = best_pos[qi];
+        if (p == 0xFFFFFFFFu || p >= pc.ctx_len) continue;
+        float dsum = 0.0;
+        uint cnt = 0u;
+        for (uint k = 1u; k <= pc.win; ++k) {
+            uint idx = p + k;
+            if (idx >= pc.ctx_len) break;
+            int raw = inp[idx];
+            uint tok = raw < 0 ? 0u : uint(raw);
+            if (tok >= pc.vocab) continue;
+            uint ebase = tok * pc.dim;
+            float dot = 0.0;
+            for (uint d = 0u; d < pc.dim; ++d)
+                dot += out_emb[obase + d] * emb[ebase + d];
+            dsum += dot;
+            ++cnt;
+        }
+        if (cnt == 0u) continue;
+        float sc = dsum / float(cnt);
+        if (sc > best) best = sc;
+    }
+    logits[t] = best == -1e30 ? 0.0 : best;
+}

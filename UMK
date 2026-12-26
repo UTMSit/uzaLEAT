@@ -1,0 +1,119 @@
+# uzaLEAT Build System (umk) — clean Wander FLETTOHM v3.4 branch
+
+CXX = g++
+GLSLC = glslc
+GLSLC_FLAGS = -O -fshader-stage=compute --target-env=vulkan1.2
+
+VK_INC_PATH = $(shell pkg-config --variable=includedir vulkan 2>/dev/null || echo "/usr/include")
+VK_LIB_PATH = $(shell pkg-config --variable=libdir vulkan 2>/dev/null || echo "/usr/lib64")
+
+CXXFLAGS = -std=c++17 -O3 -march=native -mtune=native -fopenmp -fPIC -Wall -Wextra -I. -I$(VK_INC_PATH) -DUZALEAT_USE_VULKAN
+LDFLAGS = -lpthread -ldl -fopenmp -rdynamic -L$(VK_LIB_PATH) -lvulkan
+VULKAN_SRC = vulkan_backend.cpp
+
+SRCS = main.cpp uzaleat_core.cpp serve_bridge.cpp gutr_parser.cpp gutr_vm.cpp $(VULKAN_SRC)
+OBJS = $(SRCS:.cpp=.o)
+
+%.o: %.cpp
+    $(CXX) $(CXXFLAGS) -c -o $@ $<
+eoc
+
+compile_shaders:
+    mkdir -p shaders
+    $(GLSLC) $(GLSLC_FLAGS) shaders/add_diagonal.comp -o shaders/add_diagonal.spv || $(GLSLC) -O -fshader-stage=compute shaders/add_diagonal.comp -o shaders/add_diagonal.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/add_to_row.comp -o shaders/add_to_row.spv || $(GLSLC) -O -fshader-stage=compute shaders/add_to_row.comp -o shaders/add_to_row.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/argmax.comp -o shaders/argmax.spv || $(GLSLC) -O -fshader-stage=compute shaders/argmax.comp -o shaders/argmax.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/ew_add.comp -o shaders/ew_add.spv || $(GLSLC) -O -fshader-stage=compute shaders/ew_add.comp -o shaders/ew_add.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/ew_mul.comp -o shaders/ew_mul.spv || $(GLSLC) -O -fshader-stage=compute shaders/ew_mul.comp -o shaders/ew_mul.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/ew_mul_scalar.comp -o shaders/ew_mul_scalar.spv || $(GLSLC) -O -fshader-stage=compute shaders/ew_mul_scalar.comp -o shaders/ew_mul_scalar.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/ew_sub.comp -o shaders/ew_sub.spv || $(GLSLC) -O -fshader-stage=compute shaders/ew_sub.comp -o shaders/ew_sub.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/extract_row.comp -o shaders/extract_row.spv || $(GLSLC) -O -fshader-stage=compute shaders/extract_row.comp -o shaders/extract_row.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/gelu.comp -o shaders/gelu.spv || $(GLSLC) -O -fshader-stage=compute shaders/gelu.comp -o shaders/gelu.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/matmul_small.comp -o shaders/matmul_small.spv || $(GLSLC) -O -fshader-stage=compute shaders/matmul_small.comp -o shaders/matmul_small.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/matmul_medium.comp -o shaders/matmul_medium.spv || $(GLSLC) -O -fshader-stage=compute shaders/matmul_medium.comp -o shaders/matmul_medium.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/matmul_large.comp -o shaders/matmul_large.spv || $(GLSLC) -O -fshader-stage=compute shaders/matmul_large.comp -o shaders/matmul_large.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/rms_norm.comp -o shaders/rms_norm.spv || $(GLSLC) -O -fshader-stage=compute shaders/rms_norm.comp -o shaders/rms_norm.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/row_mat.comp -o shaders/row_mat.spv || $(GLSLC) -O -fshader-stage=compute shaders/row_mat.comp -o shaders/row_mat.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/row_mat_trans_b.comp -o shaders/row_mat_trans_b.spv || $(GLSLC) -O -fshader-stage=compute shaders/row_mat_trans_b.comp -o shaders/row_mat_trans_b.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/sigmoid.comp -o shaders/sigmoid.spv || $(GLSLC) -O -fshader-stage=compute shaders/sigmoid.comp -o shaders/sigmoid.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/softmax.comp -o shaders/softmax.spv || $(GLSLC) -O -fshader-stage=compute shaders/softmax.comp -o shaders/softmax.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/softmax_row.comp -o shaders/softmax_row.spv || $(GLSLC) -O -fshader-stage=compute shaders/softmax_row.comp -o shaders/softmax_row.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/sub_scalar_from_row.comp -o shaders/sub_scalar_from_row.spv || $(GLSLC) -O -fshader-stage=compute shaders/sub_scalar_from_row.comp -o shaders/sub_scalar_from_row.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/swiglu.comp -o shaders/swiglu.spv || $(GLSLC) -O -fshader-stage=compute shaders/swiglu.comp -o shaders/swiglu.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/tanh.comp -o shaders/tanh.spv || $(GLSLC) -O -fshader-stage=compute shaders/tanh.comp -o shaders/tanh.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/wkv.comp -o shaders/wkv.spv || $(GLSLC) -O -fshader-stage=compute shaders/wkv.comp -o shaders/wkv.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/zero_buffer.comp -o shaders/zero_buffer.spv || $(GLSLC) -O -fshader-stage=compute shaders/zero_buffer.comp -o shaders/zero_buffer.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_zero.comp -o shaders/fv34_zero.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_zero.comp -o shaders/fv34_zero.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_touch.comp -o shaders/fv34_touch.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_touch.comp -o shaders/fv34_touch.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_update.comp -o shaders/fv34_update.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_update.comp -o shaders/fv34_update.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_normalize.comp -o shaders/fv34_normalize.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_normalize.comp -o shaders/fv34_normalize.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_readout.comp -o shaders/fv34_readout.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_readout.comp -o shaders/fv34_readout.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_scores.comp -o shaders/fv34_scores.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_scores.comp -o shaders/fv34_scores.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/cx_update_emb_in.comp -o shaders/cx_update_emb_in.spv || $(GLSLC) -O -fshader-stage=compute shaders/cx_update_emb_in.comp -o shaders/cx_update_emb_in.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_bind_logits.comp -o shaders/fv34_bind_logits.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_bind_logits.comp -o shaders/fv34_bind_logits.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/fv34_seqbind_logits.comp -o shaders/fv34_seqbind_logits.spv || $(GLSLC) -O -fshader-stage=compute shaders/fv34_seqbind_logits.comp -o shaders/fv34_seqbind_logits.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/cx_seqstate.comp -o shaders/cx_seqstate.spv || $(GLSLC) -O -fshader-stage=compute shaders/cx_seqstate.comp -o shaders/cx_seqstate.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/cx_seqstate_blend.comp -o shaders/cx_seqstate_blend.spv || $(GLSLC) -O -fshader-stage=compute shaders/cx_seqstate_blend.comp -o shaders/cx_seqstate_blend.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/cx_sqtrain.comp -o shaders/cx_sqtrain.spv || $(GLSLC) -O -fshader-stage=compute shaders/cx_sqtrain.comp -o shaders/cx_sqtrain.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/cx_recur_train.comp -o shaders/cx_recur_train.spv || $(GLSLC) -O -fshader-stage=compute shaders/cx_recur_train.comp -o shaders/cx_recur_train.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/cx_recur_step.comp -o shaders/cx_recur_step.spv || $(GLSLC) -O -fshader-stage=compute shaders/cx_recur_step.comp -o shaders/cx_recur_step.spv
+    $(GLSLC) $(GLSLC_FLAGS) shaders/cx_rowgen.comp -o shaders/cx_rowgen.spv || $(GLSLC) -O -fshader-stage=compute shaders/cx_rowgen.comp -o shaders/cx_rowgen.spv
+    echo "Shaders compiled."
+eoc
+
+shaders: compile_shaders
+eoc
+
+uzaLEAT: compile_shaders $(OBJS)
+    rm -f $@
+    $(CXX) $(CXXFLAGS) -o $@ $(OBJS) $(LDFLAGS)
+eoc
+
+wander_v34.o: wander_v34.cpp wander_v34.hpp
+    $(CXX) $(CXXFLAGS) -c -o $@ $<
+eoc
+
+libwander_v34.so: wander_v34.o
+    rm -f $@
+    $(CXX) $(CXXFLAGS) -fPIC -shared -o $@ $^ $(LDFLAGS)
+eoc
+
+model: wander_v34.o
+    rm -f libwander_v34.so
+    $(CXX) $(CXXFLAGS) -fPIC -shared -o libwander_v34.so wander_v34.o $(LDFLAGS)
+    echo "=== WANDER V3.4 BUILD COMPLETE ==="
+eoc
+
+build: compile_shaders $(OBJS)
+    rm -f uzaLEAT
+    $(CXX) $(CXXFLAGS) -o uzaLEAT $(OBJS) $(LDFLAGS)
+    echo "=== BUILD COMPLETE ==="
+eoc
+
+tools/uleat2gguf: tools/uleat2gguf.cpp
+    $(CXX) $(CXXFLAGS) -o $@ $< -lpthread
+eoc
+
+tools/uleat2safetensors: tools/uleat2safetensors.cpp
+    $(CXX) $(CXXFLAGS) -o $@ $< -lpthread
+eoc
+
+u2gguf: tools/uleat2gguf
+    echo "=== ULEAT2GGUF BUILD COMPLETE ==="
+eoc
+
+u2st: tools/uleat2safetensors
+    echo "=== ULEAT2SAFETENSORS BUILD COMPLETE ==="
+eoc
+
+clean:
+    rm -f *.o uzaLEAT *.so shaders/*.spv
+    rm -f .umk_cache
+    rm -f *.d
+eoc
+
+cleanm:
+    rm -f *.so
+    rm -f *.o
+    rm -f .umk_cache
+eoc

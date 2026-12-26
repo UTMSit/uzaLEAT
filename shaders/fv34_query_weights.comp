@@ -1,0 +1,167 @@
+#version 450
+
+// Input-conditioned Hebbian readout, stage 1.
+// For every context position, count how strongly the local suffix matches the
+// caller-supplied query (question tail + option for MCQ, prompt tail for
+// chat/code). Matching positions are assigned the same key the write path used
+// for that position, so stage 2 can retrieve the stored next-token correlation.
+// No target, prediction error, gradient or error vector is involved.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer QueryBuf { int query[]; };
+layout(set = 0, binding = 2) buffer WeightBuf { float weights[]; };
+layout(set = 0, binding = 3) buffer SlotBuf { uint slots[]; };
+layout(set = 0, binding = 4) buffer SemBuf { uint sem[]; };
+layout(set = 0, binding = 5) buffer QueryWeightBuf { float qweights[]; };
+layout(set = 0, binding = 6) buffer CountBuf { uint counts[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint query_len;
+    uint window;
+    uint key_dim;
+    uint vocab;
+    uint radius;
+    uint semantic;
+    uint min_match;
+    uint bigram_only;
+    uint ngram_len;
+    uint order;
+    uint stop_count;  // drop query tokens/ngrams above this corpus count; 0 = off
+    uint back;        // 1 = read the backward-association key channel
+} pc;
+
+const uint SEM_K = 8u;
+
+uint context_slot(uint ctid, uint prev1, uint prev2, uint off, uint h) {
+    uint p1 = prev1 < pc.vocab ? prev1 : 0u;
+    uint p2 = prev2 < pc.vocab ? prev2 : 0u;
+    uint x;
+    if (pc.semantic == 0u) {
+        if (h == 0u) {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + p2 * 0xC2B2AE35u + h * 0x27D4EB2Fu;
+        }
+    } else {
+        if (h == 0u) {
+            uint s = sem[ctid * SEM_K + (off % SEM_K)];
+            x = s + p1 * 0x85EBCA6Bu + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            uint s0 = sem[ctid * SEM_K + 2u];
+            uint s1 = sem[p1 * SEM_K + 3u];
+            uint s2 = sem[p2 * SEM_K + 4u];
+            x = s0 ^ (s1 * 0x85EBCA6Bu) ^ (s2 * 0xC2B2AE35u)
+              ^ (h * 0x27D4EB2Fu);
+        }
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+// Content hash over the last pc.order tokens. order=0 disables it and the
+// query keeps the h=0 positional key, so old checkpoints stay valid.
+uint long_mix(uint p) {
+    uint x = 0x27D4EB2Fu;
+    uint off = 0u;
+    for (uint k = 0u; k < pc.order; ++k) {
+        int raw = (p >= off) ? inp[p - off] : 0;
+        uint t = raw < 0 ? 0u : uint(raw);
+        x = x * 0x9E3779B9u + t + 0x85EBCA6Bu;
+        off = off == 0u ? 1u : off * 2u;
+    }
+    return x;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.ctx_len) return;
+
+    const int raw = inp[p];
+    const uint ctid = raw < 0 ? 0u : uint(raw);
+    if (ctid >= pc.vocab || raw < 0) {
+        weights[p] = 0.0f;
+        slots[p] = 0u;
+        return;
+    }
+
+    uint qn = min(pc.query_len, 128u);
+    float match = 0.0;
+    for (uint qi = 0u; qi < qn && pc.bigram_only == 0u; ++qi) {
+        int qt = query[qi];
+        if (qt < 0 || uint(qt) >= pc.vocab) continue;
+        // Stop-word cutoff: tokens this frequent match everywhere and dominate
+        // the weights regardless of IDF. 0 keeps every token (old behavior).
+        if (pc.stop_count > 0u && counts[uint(qt)] > pc.stop_count) continue;
+        // Inverse corpus frequency makes rare option words informative and
+        // common question words weak. This is a write-count statistic, not a
+        // learned error or target signal.
+        float idf = 1.0f / max(1.0f, log(1.0f + float(counts[uint(qt)])));
+        float qw = qweights[qi] * idf;
+        for (uint k = 0u; k <= pc.radius && k <= p; ++k) {
+            int other = inp[p - k];
+            if (other == qt) {
+                match += 0.25f * qw * exp(-float(k) / (float(pc.radius) + 1.0f));
+                break;
+            }
+        }
+    }
+    // Consecutive query n-grams make retrieval sensitive to word order. A
+    // shuffled passage keeps unigram counts but loses almost all exact
+    // multi-token runs, so its retrieved state cannot match the real passage.
+    uint n = min(max(pc.ngram_len, 2u), 8u);
+    for (uint qi = 0u; qi + n <= qn; ++qi) {
+        bool valid = true;
+        float ilog = 0.0f;
+        float qwsum = 0.0f;
+        for (uint j = 0u; j < n; ++j) {
+            int t = query[qi + j];
+            if (t < 0 || uint(t) >= pc.vocab) { valid = false; break; }
+            if (pc.stop_count > 0u && counts[uint(t)] > pc.stop_count) {
+                valid = false;
+                break;
+            }
+            ilog += log(1.0f + float(counts[uint(t)]));
+            qwsum += qweights[qi + j];
+        }
+        if (!valid) continue;
+        float qw = (qwsum / float(n)) / max(1.0f, ilog);
+        for (uint k = 0u; k <= pc.radius && k <= p &&
+                          p - k + n <= pc.ctx_len; ++k) {
+            bool same = true;
+            for (uint j = 0u; j < n; ++j) {
+                if (inp[p - k + j] != query[qi + j]) { same = false; break; }
+            }
+            if (same) {
+                match += float(n) * qw * exp(-float(k) / (float(pc.radius) + 1.0f));
+                break;
+            }
+        }
+    }
+    if (match < float(pc.min_match)) {
+        weights[p] = 0.0f;
+        slots[p] = 0u;
+        return;
+    }
+
+    uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+    uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+    weights[p] = match / float(qn);
+    // With a key order set, retrieve the precise long-context row instead of
+    // the positional bigram: the matched position's own continuation is what
+    // the query wants to read.
+    if (pc.back != 0u)
+        slots[p] = context_slot(ctid, prev1, prev2, 0u, 2u);
+    else if (pc.order > 0u)
+        slots[p] = context_slot(ctid, prev1, long_mix(p), 0u, 1u);
+    else
+        slots[p] = context_slot(ctid, prev1, prev2, 0u, 0u);
+}

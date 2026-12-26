@@ -1,0 +1,100 @@
+#version 450
+
+// Sparse Hebbian readout: a candidate token is scored by the co-occurrence
+// counts stored in the rows queried by the current context. No error signal.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer LogitBuf { float logits[]; };
+layout(set = 0, binding = 1) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 2) buffer TokBuf { uint tok[]; };
+layout(set = 0, binding = 3) buffer CntBuf { uint cnt[]; };
+layout(set = 0, binding = 4) buffer PriorBuf { uint prior[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint window;
+    uint hashes;
+    uint key_dim;
+    uint vocab;
+    uint route;
+    uint k;
+    uint weight_bits;
+    uint prior_weight_bits;
+} pc;
+
+const float PHRASE_WEIGHT = 0.5;
+
+uint context_slot(uint ctid, uint prev1, uint prev2, uint off, uint h) {
+    uint p1 = prev1 < pc.vocab ? prev1 : 0u;
+    uint p2 = prev2 < pc.vocab ? prev2 : 0u;
+    uint x;
+    if (h == 0u) {
+        x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+          + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+    } else {
+        x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+          + p2 * 0xC2B2AE35u + h * 0x27D4EB2Fu;
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+float hash_weight(uint h) { return h == 0u ? 1.0 : PHRASE_WEIGHT; }
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.vocab) return;
+
+    uint n = pc.ctx_len;
+    uint span = min(n, pc.window);
+    if (span == 0u) span = 1u;
+    uint channels = pc.hashes;
+    uint limit = min(pc.route, span * channels);
+
+    float norm2 = 0.0;
+    uint un = 0u;
+    for (uint off = 0u; off < span && un < limit; ++off) {
+        float w = exp(-float(off) / float(pc.window));
+        for (uint h = 0u; h < channels && un < limit; ++h) {
+            float hw = hash_weight(h) * w;
+            norm2 += hw * hw;
+            ++un;
+        }
+    }
+    float inv_norm = inversesqrt(max(norm2, 1e-12));
+    float pw = uintBitsToFloat(pc.prior_weight_bits);
+
+    float sum = 0.0;
+    uint used = 0u;
+    for (uint off = 0u; off < span && used < limit; ++off) {
+        uint p = n - 1u - off;
+        int raw = inp[p];
+        if (raw < 0) continue;
+        uint ctid = uint(raw);
+        if (ctid >= pc.vocab) continue;
+        uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+        uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+        float w = exp(-float(off) / float(pc.window));
+        for (uint h = 0u; h < channels && used < limit; ++h) {
+            uint slot = context_slot(ctid, prev1, prev2, off, h);
+            float hw = hash_weight(h) * w * inv_norm;
+            uint base = slot * pc.k;
+            for (uint j = 0u; j < pc.k; ++j) {
+                if (tok[base + j] == i) {
+                    float den = 1.0;
+                    if (pw > 0.0)
+                        den = max(1.0, pow(log(1.0 + min(float(prior[i]), 100000.0f)), pw));
+                    sum += hw * log(1.0 + float(cnt[base + j])) / den;
+                }
+            }
+            ++used;
+        }
+    }
+    float weight = uintBitsToFloat(pc.weight_bits);
+    logits[i] += weight * sum * 0.25f;
+}

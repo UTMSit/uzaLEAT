@@ -1,0 +1,59 @@
+#version 450
+
+// Tiled reservoir correlation moment G += sum_t z_t z_t^T over supervised
+// target positions. Each workgroup computes one 16x16 tile over a token
+// split and writes a partial; a reduction pass sums splits into G. Closed-form
+// sufficient statistic only; no gradient, error vector or optimizer.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer FeatBuf { float feats[]; };
+layout(set = 0, binding = 1) buffer MaskBuf { int mask[]; };
+layout(set = 0, binding = 2) buffer PartBuf { float gpart[]; };
+
+layout(push_constant) uniform Params {
+    uint F;
+    uint total;
+    uint tiles;
+    uint split_k;
+} pc;
+
+shared float shA[16][17];
+shared float shB[16][17];
+
+void main() {
+    uint F = pc.F;
+    uint tiles = pc.tiles;
+    uint wgx = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint ti = wgx / tiles;
+    uint tj = wgx - ti * tiles;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint i = ti * 16u + lx;
+    uint j = tj * 16u + ly;
+
+    uint t0 = (uint(pc.total) * s) / pc.split_k;
+    uint t1 = (uint(pc.total) * (s + 1u)) / pc.split_k;
+
+    float acc = 0.0f;
+    for (uint kb = t0; kb < t1; kb += 16u) {
+        uint tt = kb + ly;
+        float av = 0.0f;
+        float bv = 0.0f;
+        if (tt < t1 && mask[tt] != 0) {
+            uint ii = ti * 16u + lx;
+            uint jj = tj * 16u + lx;
+            if (ii < F) av = feats[tt * F + ii];
+            if (jj < F) bv = feats[tt * F + jj];
+        }
+        shA[lx][ly] = av;
+        shB[ly][lx] = bv;
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk)
+            acc += shA[lx][kk] * shB[kk][ly];
+        barrier();
+    }
+    if (i < F && j < F)
+        gpart[(s * F + i) * F + j] = acc;
+}

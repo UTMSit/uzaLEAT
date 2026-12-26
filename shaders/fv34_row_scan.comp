@@ -1,0 +1,43 @@
+#version 450
+
+// Content-addressable router over the fast-weight rows. One invocation per
+// row: score = <qvec, row>. mode 0 publishes the max score; mode 1 gathers
+// rows within rel*max into a fixed-point accumulator. This is the classical
+// Hebbian recall rule (pattern completion by similarity), not a gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 1) buffer RowCntBuf { uint row_counts[]; };
+layout(set = 0, binding = 2) buffer QvecBuf { float qvec[]; };
+layout(set = 0, binding = 3) buffer MaxBuf { uint max_bits[]; };
+layout(set = 0, binding = 4) buffer AccBuf { int acc[]; };
+layout(set = 0, binding = 5) buffer CntBuf { uint acc_count[]; };
+
+layout(push_constant) uniform Params {
+    uint key_dim;
+    uint dim;
+    uint rel_bits;
+    uint mode;
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+
+void main() {
+    uint r = gl_GlobalInvocationID.x;
+    if (r >= pc.key_dim) return;
+    if (row_counts[r] == 0u) return;
+    uint base = r * pc.dim;
+    float score = 0.0;
+    for (uint d = 0u; d < pc.dim; ++d)
+        score += float(mem_bits[base + d]) / FIXED_SCALE * qvec[d];
+    if (pc.mode == 0u) {
+        if (score > 0.0) atomicMax(max_bits[0], floatBitsToUint(score));
+        return;
+    }
+    float thr = uintBitsToFloat(pc.rel_bits) * uintBitsToFloat(max_bits[0]);
+    if (score < thr) return;
+    for (uint d = 0u; d < pc.dim; ++d)
+        atomicAdd(acc[d], mem_bits[base + d] / 1024);
+    atomicAdd(acc_count[0], 1u);
+}

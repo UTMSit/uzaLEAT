@@ -1,0 +1,76 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer LogitBuf { float logits[]; };
+layout(set = 0, binding = 1) buffer K1B { uint k1b[]; };
+layout(set = 0, binding = 2) buffer K2B { uint k2b[]; };
+layout(set = 0, binding = 3) buffer CB { uint cb[]; };
+layout(set = 0, binding = 4) buffer K1T { uint k1t[]; };
+layout(set = 0, binding = 5) buffer K2T { uint k2t[]; };
+layout(set = 0, binding = 6) buffer CT { uint ct[]; };
+layout(set = 0, binding = 7) buffer PriorBuf { uint prior[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint prev1;
+    uint prev2;
+    uint w2_bits;
+    uint w3_bits;
+    uint prior_w_bits;
+} pc;
+
+const uint EMPTY = 0xFFFFFFFFu;
+const uint SIZE2 = 16777216u;
+const uint SIZE3 = 33554432u;
+
+uint mix64(uint x) {
+    uint z = x;
+    z ^= z >> 16;
+    z *= 0x7FEB352Du;
+    z ^= z >> 15;
+    z *= 0x846CA68Bu;
+    z ^= z >> 16;
+    return z;
+}
+
+uint lookup2(uint ctx, uint tid) {
+    uint seed = mix64(ctx * 0x9E3779B9u + tid * 0x85EBCA6Bu);
+    uint mask = SIZE2 - 1u;
+    for (uint p = 0u; p < 12u; ++p) {
+        uint slot = (seed + p) & mask;
+        if (k1b[slot] == ctx && k2b[slot] == tid) return cb[slot];
+        if (k1b[slot] == EMPTY) return 0u;
+    }
+    return 0u;
+}
+
+uint lookup3(uint ctx, uint tid) {
+    uint seed = mix64(ctx * 0x9E3779B9u + tid * 0x85EBCA6Bu);
+    uint mask = SIZE3 - 1u;
+    for (uint p = 0u; p < 12u; ++p) {
+        uint slot = (seed + p) & mask;
+        if (k1t[slot] == ctx && k2t[slot] == tid) return ct[slot];
+        if (k1t[slot] == EMPTY) return 0u;
+    }
+    return 0u;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.vocab) return;
+
+    uint ctx2 = pc.prev1;
+    uint ctx3 = pc.prev2 * pc.vocab + pc.prev1;
+    uint c2 = lookup2(ctx2, i);
+    uint c3 = lookup3(ctx3, i);
+
+    float w2 = uintBitsToFloat(pc.w2_bits);
+    float w3 = uintBitsToFloat(pc.w3_bits);
+    float pw = uintBitsToFloat(pc.prior_w_bits);
+    float s = 0.0;
+    if (w2 > 0.0 && c2 > 0u) s += w2 * log(1.0 + float(c2));
+    if (w3 > 0.0 && c3 > 0u) s += w3 * log(1.0 + float(c3));
+    if (pw > 0.0) s -= pw * log(1.0 + min(float(prior[i]), 1000000.0));
+    logits[i] += s * 0.25f;
+}

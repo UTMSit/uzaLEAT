@@ -1,0 +1,49 @@
+#version 450
+
+// Per-position sequential transition states for TRAINING accumulation
+// (default off, WANDER_SEQSTATE=1). Single-threaded recurrence over the
+// chunk: s_t <- decay * s_{t-1} + emb[t] (elementwise*) emb[t-1], written
+// norm-rescaled (0.577) into state[t] so closed-form accumulation sees
+// the same scale as window-mean states. Order-sensitive correlation
+// representation; no target/error term. Recurrence resets per chunk.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 2) buffer StateBuf { float state[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint dim;
+    uint decay_bits;
+} pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    float decay = uintBitsToFloat(pc.decay_bits);
+    uint dmax = min(pc.dim, 256u);
+    float s[256];
+    for (uint d = 0u; d < 256u; ++d) s[d] = 0.0;
+    for (uint t = 0u; t < pc.n; ++t) {
+        int r1 = inp[t];
+        uint t1 = r1 < 0 ? 0u : uint(r1);
+        uint b1 = t1 * pc.dim;
+        if (t == 0u) {
+            for (uint d = 0u; d < dmax; ++d) s[d] = emb[b1 + d];
+        } else {
+            int r0 = inp[t - 1u];
+            uint t0 = r0 < 0 ? 0u : uint(r0);
+            uint b0 = t0 * pc.dim;
+            for (uint d = 0u; d < dmax; ++d)
+                s[d] = decay * s[d] + emb[b1 + d] * emb[b0 + d];
+        }
+        float n2 = 0.0;
+        for (uint d = 0u; d < dmax; ++d) n2 += s[d] * s[d];
+        float len = sqrt(n2);
+        float scale = len > 1e-12 ? 0.577 / len : 0.0;
+        uint base = t * pc.dim;
+        for (uint d = 0u; d < pc.dim; ++d)
+            state[base + d] = (d < dmax ? s[d] * scale : 0.0);
+    }
+}

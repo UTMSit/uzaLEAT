@@ -1,0 +1,142 @@
+#version 450
+
+// Explicit-label associative readout. Each memory row remembers the target
+// token that was correlated into it; a queried row votes for that token.
+// No gradient, no error vector: only stored Hebbian associations are read.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer TargetBuf { uint row_target[]; };
+layout(set = 0, binding = 2) buffer VoteBuf { int votes[]; };
+layout(set = 0, binding = 3) buffer SemBuf { uint sem[]; };
+layout(set = 0, binding = 4) buffer RowCountBuf { uint row_counts[]; };
+layout(set = 0, binding = 5) buffer MaxBuf { uint vmax[]; };
+layout(set = 0, binding = 6) buffer Vote2Buf { int votes2[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint window;
+    uint hashes;
+    uint key_dim;
+    uint dim;
+    uint vocab;
+    uint route;
+    uint samples;
+    uint semantic;
+    uint row_idf;
+    uint row_idf_scale_bits;
+    uint hard;
+    uint rel_bits;
+} pc;
+
+const float FIXED_SCALE = 1048576.0f;
+const float PHRASE_WEIGHT = 0.5f;
+const uint SEM_K = 8u;
+
+uint context_slot(uint ctid, uint prev1, uint prev2, uint off, uint h) {
+    uint p1 = prev1 < pc.vocab ? prev1 : 0u;
+    uint p2 = prev2 < pc.vocab ? prev2 : 0u;
+    uint x;
+    if (pc.semantic == 0u) {
+        if (h == 0u) {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + p2 * 0xC2B2AE35u + h * 0x27D4EB2Fu;
+        }
+    } else {
+        if (h == 0u) {
+            uint s = sem[ctid * SEM_K + (off % SEM_K)];
+            x = s + p1 * 0x85EBCA6Bu + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            uint s0 = sem[ctid * SEM_K + 2u];
+            uint s1 = sem[p1 * SEM_K + 3u];
+            uint s2 = sem[p2 * SEM_K + 4u];
+            x = s0 ^ (s1 * 0x85EBCA6Bu) ^ (s2 * 0xC2B2AE35u)
+              ^ (h * 0x27D4EB2Fu);
+        }
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+float hash_weight(uint h) {
+    return h == 0u ? 1.0 : PHRASE_WEIGHT;
+}
+
+float idf_weight(uint slot) {
+    float c = 1.0f + float(row_counts[slot]) / uintBitsToFloat(pc.row_idf_scale_bits);
+    if (pc.row_idf == 1u) return inversesqrt(c);
+    if (pc.row_idf == 2u) return 1.0f / c;
+    if (pc.row_idf == 3u) return 1.0f / (c * c);
+    if (pc.row_idf == 4u) return 1.0f / (c * c * c);
+    return 1.0f;
+}
+
+void main() {
+    uint s = gl_GlobalInvocationID.x;
+    if (s >= pc.samples) return;
+
+    uint n = pc.ctx_len;
+    uint span = min(n, pc.window);
+    if (span == 0u) span = 1u;
+    uint channels = pc.hashes;
+    uint limit = min(pc.route, span * channels);
+    if (s >= limit) return;
+
+    float norm2 = 0.0f;
+    uint used_norm = 0u;
+    for (uint off = 0u; off < span && used_norm < limit; ++off) {
+        for (uint h = 0u; h < channels && used_norm < limit; ++h) {
+            float hw = hash_weight(h) * exp(-float(off) / float(pc.window));
+            norm2 += hw * hw;
+            ++used_norm;
+        }
+    }
+    float inv_norm = inversesqrt(max(norm2, 1e-12f));
+
+    uint off = s / channels;
+    uint h = s % channels;
+    if (off >= span) return;
+    uint p = n - 1u - off;
+    int raw = inp[p];
+    uint ctid = raw < 0 ? 0u : uint(raw);
+    if (ctid >= pc.vocab) return;
+    uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+    uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+
+    uint slot = context_slot(ctid, prev1, prev2, off, h);
+    float w = hash_weight(h) * exp(-float(off) / float(pc.window)) * inv_norm;
+    if (pc.row_idf != 0u) w *= idf_weight(slot);
+
+    uint tid = row_target[slot];
+    if (tid >= pc.vocab) return;
+    int wi = int(w * FIXED_SCALE);
+    if (pc.hard == 1u) {
+        // Hard content-addressed decision: keep only the strongest row per
+        // target token. Weights are positive, so their float bits are
+        // monotone as signed ints and atomicMax is exact.
+        atomicMax(votes[tid], wi);
+    } else if (pc.hard == 2u) {
+        // Stage A of the two-stage decision: global max row weight.
+        atomicMax(vmax[0], uint(wi));
+    } else if (pc.hard == 3u) {
+        // Stage B: sum only rows within rel of the max row weight.
+        float rel = uintBitsToFloat(pc.rel_bits);
+        if (w >= rel * uintBitsToFloat(vmax[0]))
+            atomicAdd(votes[tid], wi);
+    } else if (pc.hard == 4u) {
+        // Agreement: the exact short key and the long-range key vote into
+        // separate tallies; a token can win only if both name it.
+        if (h == 0u) atomicAdd(votes[tid], wi);
+        else atomicAdd(votes2[tid], wi);
+    } else {
+        atomicAdd(votes[tid], wi);
+    }
+}

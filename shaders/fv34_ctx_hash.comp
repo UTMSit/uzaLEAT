@@ -1,0 +1,35 @@
+#version 450
+
+// Rolling-free n-gram hash of the context, computed once per forward:
+// hash[p] = sum_j (inp[p+j] + 1) * prime[j] for p + n <= len, else 0.
+// The address scan compares these hashes (one read) instead of n token reads
+// and verifies exact equality on a match. Pure indexing aid; no learning.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer HashBuf { uint ctx_hash[]; };
+
+layout(push_constant) uniform Params {
+    uint len;
+    uint ngram;
+} pc;
+
+const uint PRIMES[8] = uint[8](0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du,
+                              0x27D4EB2Fu, 0x165667B1u, 0xD3A2646Cu,
+                              0xFD7046C5u, 0xB55A4F09u);
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.len) return;
+    uint n = min(max(pc.ngram, 2u), 8u);
+    if (p + n > pc.len) { ctx_hash[p] = 0u; return; }
+    uint h = 0u;
+    for (uint j = 0u; j < n; ++j) {
+        int raw = inp[p + j];
+        uint t = raw < 0 ? 0u : uint(raw);
+        h += (t + 1u) * PRIMES[j];
+    }
+    // 0 is the "invalid" sentinel; a real hash of 0 is verified by tokens.
+    ctx_hash[p] = h;
+}

@@ -1,0 +1,112 @@
+#version 450
+
+// Sparse Hebbian association memory. Each hashed context row keeps a small
+// top-K list of target tokens and their co-occurrence counts. All writes are
+// correlation counts; there is no gradient, error vector, or prediction delta.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer TgtBuf { int tgt[]; };
+layout(set = 0, binding = 2) buffer MaskBuf { int mask[]; };
+layout(set = 0, binding = 3) buffer TokBuf { uint tok[]; };
+layout(set = 0, binding = 4) buffer CntBuf { uint cnt[]; };
+
+layout(push_constant) uniform Params {
+    uint seq_len;
+    uint window;
+    uint hashes;
+    uint key_dim;
+    uint vocab;
+    uint route;
+    uint base_offset;
+    uint k;
+    uint recency;
+} pc;
+
+const float PHRASE_WEIGHT = 0.5;
+
+uint context_slot(uint ctid, uint prev1, uint prev2, uint off, uint h) {
+    uint p1 = prev1 < pc.vocab ? prev1 : 0u;
+    uint p2 = prev2 < pc.vocab ? prev2 : 0u;
+    uint x;
+    if (h == 0u) {
+        x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+          + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+    } else {
+        x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+          + p2 * 0xC2B2AE35u + h * 0x27D4EB2Fu;
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+float hash_weight(uint h) { return h == 0u ? 1.0 : PHRASE_WEIGHT; }
+
+void store(uint slot, uint tid, float w) {
+    uint base = slot * pc.k;
+    // Recency-weighted counts: decay the row before every write so recent
+    // correlations dominate instead of saturating at the cell cap.
+    if (pc.recency != 0u) {
+        for (uint j = 0u; j < pc.k; ++j) {
+            uint c = cnt[base + j];
+            if (c != 0u) cnt[base + j] = c - (c >> pc.recency);
+        }
+    }
+    for (uint j = 0u; j < pc.k; ++j) {
+        uint cur = atomicAdd(cnt[base + j], 0u);
+        if (tok[base + j] == tid) {
+            // Correlation increment, scaled by the recency weight.
+            atomicAdd(cnt[base + j], uint(max(1.0f, w * 16.0f)));
+            return;
+        }
+    }
+    uint best = base;
+    uint bestc = 0xFFFFFFFFu;
+    for (uint j = 0u; j < pc.k; ++j) {
+        uint c = cnt[base + j];
+        if (c < bestc) { bestc = c; best = base + j; }
+    }
+    if (bestc > 64u) return;
+    uint old = tok[best];
+    if (old == tid) {
+        atomicAdd(cnt[best], uint(max(1.0f, w * 16.0f)));
+        return;
+    }
+    uint prev = atomicCompSwap(tok[best], old, tid);
+    if (prev == old) cnt[best] = uint(max(1.0f, w * 16.0f));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.seq_len) return;
+    if (mask[i] == 0) return;
+    uint tid = uint(tgt[i]);
+    if (tid >= pc.vocab) return;
+
+    uint n = pc.base_offset + i + 1u;
+    uint span = min(n, pc.window);
+    uint channels = pc.hashes;
+    uint limit = min(pc.route, span * channels);
+
+    uint used = 0;
+    for (uint off = 0u; off < span && used < limit; ++off) {
+        uint p = n - 1u - off;
+        int raw = inp[p];
+        if (raw < 0) continue;
+        uint ctid = uint(raw);
+        if (ctid >= pc.vocab) continue;
+        uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+        uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+        float w = exp(-float(off) / float(pc.window));
+        for (uint h = 0u; h < channels && used < limit; ++h) {
+            uint slot = context_slot(ctid, prev1, prev2, off, h);
+            store(slot, tid, w * hash_weight(h));
+            ++used;
+        }
+    }
+}

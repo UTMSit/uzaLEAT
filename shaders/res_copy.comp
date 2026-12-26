@@ -1,0 +1,18 @@
+#version 450
+
+// Simple device copy for small state buffers (e.g. snapshot the prompt-end
+// reservoir state). Pure data movement; no math, no gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer DstBuf { float dst[]; };
+layout(set = 0, binding = 1) buffer SrcBuf { float src[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+} pc;
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    if (q < pc.n) dst[q] = src[q];
+}

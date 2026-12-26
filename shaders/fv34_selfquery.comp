@@ -1,0 +1,55 @@
+#version 450
+
+// Self-query training state. At each position i the recent suffix
+// [i-qlen, i) acts as the query, and the state is the mean of the token
+// embeddings at earlier positions whose n-gram matches any query n-gram.
+// This is the same retrieval shape the inference query path uses, so the
+// solved map is trained on the state distribution it will actually see.
+// Correlation representation only: no target, error vector or gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 2) buffer StateBuf { float state[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint vocab;
+    uint dim;
+    uint qlen;    // query suffix length
+    uint win;     // how far back to search
+    uint ngram;   // match length
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint n = max(pc.ngram, 2u);
+    uint qs = i >= pc.qlen ? i - pc.qlen : 0u;
+    float sum[256];
+    uint dmax = min(pc.dim, 256u);
+    for (uint d = 0u; d < dmax; ++d) sum[d] = 0.0;
+    float cnt = 0.0;
+    uint lo = i > pc.win ? i - pc.win : 0u;
+    for (uint t = lo; t < i; ++t) {
+        if (t + n > qs) break;  // candidate must end before the query starts
+        bool matched = false;
+        for (uint qi = qs; qi + n <= i && !matched; ++qi) {
+            bool same = true;
+            for (uint j = 0u; j < n; ++j) {
+                if (inp[t + j] != inp[qi + j]) { same = false; break; }
+            }
+            if (same) matched = true;
+        }
+        if (!matched) continue;
+        int raw = inp[t];
+        uint tok = raw < 0 ? 0u : uint(raw);
+        if (tok >= pc.vocab) continue;
+        for (uint d = 0u; d < dmax; ++d)
+            sum[d] += emb[tok * pc.dim + d];
+        cnt += 1.0;
+    }
+    for (uint d = 0u; d < dmax; ++d)
+        state[i * pc.dim + d] = cnt > 0.0 ? sum[d] / cnt : 0.0;
+}

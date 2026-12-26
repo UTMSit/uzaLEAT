@@ -1,0 +1,25 @@
+#version 450
+
+// Finalise the re-estimated output prototypes: mean over contributing rows,
+// then unit norm so the readout scale matches the fixed-table initialisation.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer AccBuf { int acc[]; };
+layout(set = 0, binding = 1) buffer CntBuf { uint acc_count[]; };
+layout(set = 0, binding = 2) buffer ProtoBuf { float proto[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint dim;
+} pc;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x / pc.dim;
+    uint d = gl_GlobalInvocationID.x % pc.dim;
+    if (t >= pc.vocab) return;
+    uint c = acc_count[t];
+    if (c == 0u) return;
+    proto[t * pc.dim + d] = float(acc[t * pc.dim + d]) / (256.0 * float(c));
+    if (d == 0u) acc_count[t] = c;  // keep count for the caller's debug
+}

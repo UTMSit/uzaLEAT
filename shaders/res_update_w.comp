@@ -1,0 +1,50 @@
+#version 450
+
+// Closed-form reservoir readout W = (C * G^-1) / N via a shared-memory
+// tiled matrix product. C is V x F, Ginv is F x F, W is V x F. Correlation
+// sufficient statistics only; no gradient, error vector or optimizer.
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer CBuf { float cmat[]; };
+layout(set = 0, binding = 1) buffer GInvBuf { float ginv[]; };
+layout(set = 0, binding = 2) buffer GBuf { float gmat[]; };
+layout(set = 0, binding = 3) buffer WBuf { float wmat[]; };
+
+layout(push_constant) uniform Params {
+    uint F;
+    uint vocab;
+    uint tilesF;
+} pc;
+
+shared float shC[16][17];
+shared float shG[16][17];
+
+void main() {
+    uint F = pc.F;
+    uint tf = gl_WorkGroupID.x;
+    uint tv = gl_WorkGroupID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row = tv * 16u + ly;
+    uint col = tf * 16u + lx;
+    float n = gmat[(F - 1u) * F + (F - 1u)];
+    if (n < 1.0f) n = 1.0f;
+    float acc = 0.0f;
+    for (uint kb = 0u; kb < F; kb += 16u) {
+        float cv = 0.0f;
+        float gv = 0.0f;
+        uint kk = kb + lx;
+        uint kr = kb + ly;
+        if (row < pc.vocab && kk < F) cv = cmat[row * F + kk];
+        if (kr < F && col < F) gv = ginv[kr * F + col];
+        shC[ly][lx] = cv;
+        shG[ly][lx] = gv;
+        barrier();
+        for (uint k = 0u; k < 16u; ++k)
+            acc += shC[ly][k] * shG[k][lx];
+        barrier();
+    }
+    if (row < pc.vocab && col < F)
+        wmat[row * F + col] = acc / n;
+}

@@ -1,0 +1,30 @@
+#version 450
+
+// Normalize the reservoir correlation matrix G by its bias-bias entry
+// (the number of supervised target positions) into a scratch matrix and add
+// ridge lambda on the diagonal: A = G/N + lambda*I. Also initializes the
+// augmented inverse buffer to the identity. Plain linear algebra; no gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer GBuf { float g[]; };
+layout(set = 0, binding = 1) buffer GNBuf { float gn[]; };
+layout(set = 0, binding = 2) buffer InvBuf { float inv[]; };
+
+layout(push_constant) uniform Params {
+    uint dz;
+    uint lambda_bits;
+} pc;
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    uint dz = pc.dz;
+    if (q >= dz * dz) return;
+    float n = g[(dz - 1u) * dz + (dz - 1u)];
+    if (n < 1.0f) n = 1.0f;
+    uint r = q / dz;
+    uint c = q - r * dz;
+    float lam = uintBitsToFloat(pc.lambda_bits);
+    gn[q] = g[q] / n + ((r == c) ? lam : 0.0f);
+    inv[q] = (r == c) ? 1.0f : 0.0f;
+}

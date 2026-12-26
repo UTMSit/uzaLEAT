@@ -1,0 +1,54 @@
+#version 450
+
+// Input-conditioned Hebbian readout, stage 2.
+// Sums the next-token associations stored at the context positions selected
+// by fv34_query_weights. Association rows are pure Hebbian correlations; the
+// weights come only from the input query and write counts, never from a
+// target-prediction difference.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 1) buffer WeightBuf { float weights[]; };
+layout(set = 0, binding = 2) buffer SlotBuf { uint slots[]; };
+layout(set = 0, binding = 3) buffer OutBuf { float vhat_query[]; };
+layout(set = 0, binding = 4) buffer RowCountBuf { uint row_counts[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint dim;
+    uint key_dim;
+    uint row_idf;
+    uint row_idf_scale_bits;
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+
+float idf_weight(uint slot) {
+    float scale = uintBitsToFloat(pc.row_idf_scale_bits);
+    float c = 1.0f + float(row_counts[slot]) / scale;
+    if (pc.row_idf == 1u) return inversesqrt(c);
+    if (pc.row_idf == 2u) return 1.0f / c;
+    if (pc.row_idf == 3u) return 1.0f / (c * c);
+    if (pc.row_idf == 4u) return 1.0f / (c * c * c);
+    return 1.0f;
+}
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+
+    float sum = 0.0;
+    float norm = 0.0;
+    for (uint p = 0u; p < pc.ctx_len; ++p) {
+        float w = weights[p];
+        if (w <= 0.0f) continue;
+        uint slot = slots[p];
+        if (slot >= pc.key_dim) continue;
+        float idf = pc.row_idf != 0u ? idf_weight(slot) : 1.0f;
+        float aw = w * idf;
+        sum += aw * (float(mem_bits[slot * pc.dim + d]) / FIXED_SCALE);
+        norm += aw * aw;
+    }
+    vhat_query[d] = sum / sqrt(max(norm, 1e-12));
+}

@@ -1,0 +1,86 @@
+#version 450
+
+// Per-example prompt token bag for the reservoir feature lift. One workgroup
+// per training example; averages deterministic token feature embeddings over
+// the prompt tokens [offs[eid] .. snap] where snap is the example's snapshot
+// token position (state after the last prompt token) taken from snap_all[s0].
+// Stores the bag at pbag_all[snap * PB]. Fixed deterministic hashing only; no
+// learned weights.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TokBuf { int tok[]; };
+layout(set = 0, binding = 1) buffer OffBuf { uint offs[]; };
+layout(set = 0, binding = 2) buffer SnapBuf { uint snap_all[]; };
+layout(set = 0, binding = 3) buffer BagBuf { float pbag_all[]; };
+
+layout(push_constant) uniform Params {
+    uint PB;
+    uint vocab;
+    uint K;
+} pc;
+
+float emb_val(uint tk, uint e) {
+    uint h = tk * 0x9E3779B1u ^ (e + 1u) * 0x85EBCA77u;
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return float(h & 0x00FFFFFFu) * (2.0 / 16777216.0) - 1.0;
+}
+
+uint mix32(uint h) {
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+float token_feat(uint tk, uint e, uint W, uint K) {
+    if (K == 0u) return emb_val(tk, e);
+    uint mask = W - 1u;
+    for (uint s = 0u; s < K; ++s) {
+        uint h = mix32(tk * 0x9E3779B1u ^ (s + 1u) * 0x85EBCA77u);
+        if ((h & mask) == e) return 1.0f;
+    }
+    return 0.0f;
+}
+
+shared float sh_bag[1024];
+shared float sh_red[256];
+
+void main() {
+    uint eid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint PB = pc.PB;
+    uint s0 = offs[eid];
+    uint s1 = offs[eid + 1u];
+    if (s1 <= s0 || PB == 0u) return;
+    if (PB > 1024u) return;
+    uint sn = snap_all[s0];
+    if (sn < s0) sn = s0;
+    if (sn >= s1) sn = s1 - 1u;
+    float nrm = float(sn - s0 + 1u);
+    for (uint e = tid; e < PB; e += 256u) {
+        float sum = 0.0f;
+        for (uint t = s0; t <= sn; ++t) {
+            int raw = tok[t];
+            uint tk = raw < 0 ? 0u : uint(raw);
+            if (tk >= pc.vocab) tk = 0u;
+            sum += token_feat(tk, e, PB, pc.K);
+        }
+        sh_bag[e] = sum;
+    }
+    barrier();
+    float ss = 0.0f;
+    for (uint e = tid; e < PB; e += 256u) ss += sh_bag[e] * sh_bag[e];
+    sh_red[tid] = ss;
+    barrier();
+    for (uint st = 128u; st > 0u; st >>= 1) {
+        if (tid < st) sh_red[tid] += sh_red[tid + st];
+        barrier();
+    }
+    float norm = sqrt(max(sh_red[0], 1e-20f));
+    float scale = sqrt(float(PB) / 3.0f) / norm;
+    for (uint e = tid; e < PB; e += 256u)
+        pbag_all[sn * PB + e] = sh_bag[e] * scale;
+}

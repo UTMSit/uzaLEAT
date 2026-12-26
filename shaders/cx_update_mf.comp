@@ -1,0 +1,27 @@
+#version 450
+
+// M = C G^-1 in feature space: M is (emb_dim x feat), groups(edim*feat),
+// each invocation a full length-feat dot product. Correlation solve only.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer CBuf { float cmat[]; };
+layout(set = 0, binding = 1) buffer GinvBuf { float ginv[]; };
+layout(set = 0, binding = 2) buffer MBuf { float mmat[]; };
+
+layout(push_constant) uniform Params {
+    uint feat;
+    uint edim;
+    uint scale_bits;
+} pc;
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= pc.edim * pc.feat) return;
+    uint b = q / pc.feat;
+    uint f = q % pc.feat;
+    float sum = 0.0;
+    for (uint k = 0u; k < pc.feat; ++k)
+        sum += cmat[b * pc.feat + k] * ginv[k * pc.feat + f];
+    mmat[q] = sum * uintBitsToFloat(pc.scale_bits);
+}

@@ -1,0 +1,73 @@
+#version 450
+
+// Direct fast-weight row generation (default off, WANDER_ROWGEN=1).
+// vhat = row[slot(inp[n-1], h=0)] + 0.5 * row[slot(inp[n-1], h=1)]
+// with slots computed exactly as fv34_update/fv34_readout (semantic=0,
+// geometric long_mix when order>0), off=0 only: NO window sum, NO route
+// selection, NO idf, NO norm, NO cortex/state blending. The following
+// fv34_scores then argmaxes dot(proto[t], vhat) - i.e. generation samples
+// directly from the stored next-token distribution of the addressed row.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float vhat[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint dim;
+    uint vocab;
+    uint key_dim;
+    uint order;
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+
+uint long_mix(uint p) {
+    uint x = 0x27D4EB2Fu;
+    uint off = 0u;
+    for (uint k = 0u; k < pc.order; ++k) {
+        int raw = (p >= off) ? inp[p - off] : 0;
+        uint t = raw < 0 ? 0u : uint(raw);
+        x = x * 0x9E3779B9u + t + 0x85EBCA6Bu;
+        off = off == 0u ? 1u : off * 2u;
+    }
+    return x;
+}
+
+uint context_slot(uint ctid, uint prev1, uint prev2, uint h) {
+    uint x;
+    if (h == 0u) {
+        x = ctid * 0x9E3779B9u + prev1 * 0x85EBCA6Bu
+          + prev2 * 0xC2B2AE35u + 0x27D4EB2Fu;
+    } else {
+        x = ctid * 0x9E3779B9u + prev1 * 0x85EBCA6Bu
+          + prev2 * 0xC2B2AE35u + h * 0x27D4EB2Fu;
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    uint n = pc.ctx_len;
+    if (n == 0u) { vhat[d] = 0.0; return; }
+    uint p = n - 1u;
+    int raw = inp[p];
+    uint ctid = raw < 0 ? 0u : uint(raw);
+    if (ctid >= pc.vocab) ctid = 0u;
+    uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+    uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+    if (pc.order > 0u) prev2 = long_mix(p);
+    uint s0 = context_slot(ctid, prev1, prev2, 0u);
+    uint s1 = context_slot(ctid, prev1, prev2, 1u);
+    float v = float(mem_bits[s0 * pc.dim + d]) / FIXED_SCALE
+            + 0.5 * float(mem_bits[s1 * pc.dim + d]) / FIXED_SCALE;
+    vhat[d] = v;
+}

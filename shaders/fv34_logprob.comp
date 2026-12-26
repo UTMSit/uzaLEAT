@@ -1,0 +1,46 @@
+#version 450
+
+// Diagnostic/selection helper: return log softmax probability of one token
+// from the current readout logits. This only evaluates a forward distribution;
+// it does not update any weight and has no loss derivative.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer LogitBuf { float logits[]; };
+layout(set = 0, binding = 1) buffer OutBuf { float outv[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint target;
+} pc;
+
+shared float red[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    float mx = -3.402823466e+38;
+    for (uint i = lid; i < pc.vocab; i += 256u) mx = max(mx, logits[i]);
+    red[lid] = mx;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) red[lid] = max(red[lid], red[lid + s]);
+        barrier();
+    }
+    mx = red[0];
+    barrier();
+
+    float sum = 0.0;
+    for (uint i = lid; i < pc.vocab; i += 256u)
+        sum += exp(logits[i] - mx);
+    red[lid] = sum;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) red[lid] += red[lid + s];
+        barrier();
+    }
+    if (lid == 0u) {
+        float lse = mx + log(max(red[0], 1e-30));
+        float t = (pc.target < pc.vocab) ? logits[pc.target] : -1e30;
+        outv[0] = t - lse;
+    }
+}

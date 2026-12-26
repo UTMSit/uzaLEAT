@@ -1,0 +1,32 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 1) buffer TouchedBuf { uint touched[]; };
+layout(set = 0, binding = 2) buffer CounterBuf { uint counter[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+
+void main() {
+    uint e = gl_GlobalInvocationID.x;
+    if (e >= counter[0]) return;
+
+    uint base = uint(touched[e]) * pc.dim;
+    float ss = 0.0;
+    for (uint d = 0; d < pc.dim; ++d) {
+        float x = float(mem_bits[base + d]) / FIXED_SCALE;
+        ss += x * x;
+    }
+
+    float scale = 1.0 / max(sqrt(ss), 1e-6);
+    for (uint d = 0; d < pc.dim; ++d) {
+        uint idx = base + d;
+        float x = float(mem_bits[idx]) / FIXED_SCALE * scale;
+        mem_bits[idx] = int(x * FIXED_SCALE);
+    }
+}

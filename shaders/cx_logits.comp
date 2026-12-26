@@ -1,0 +1,41 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 1) buffer YBuf { float y[]; };
+layout(set = 0, binding = 2) buffer LogitBuf { float logits[]; };
+layout(set = 0, binding = 3) buffer CountBuf { uint counts[]; };
+layout(set = 0, binding = 4) buffer SrcBuf { float src[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint dim;
+    uint weight_bits;
+    uint prior_bits;
+    uint add;
+    uint copy_emb_bits;  // alpha: logit[t] += alpha * <emb[t], y>
+} pc;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.vocab) return;
+    float sum = 0.0;
+    float csum = 0.0;
+    float alpha = uintBitsToFloat(pc.copy_emb_bits);
+    for (uint d = 0u; d < pc.dim; ++d) {
+        sum += emb[t * pc.dim + d] * y[d];
+        // Content-addressed recall: the same embedding row on the input side
+        // measures how much token t is present in the retrieved state, which
+        // the next-token map alone cannot express.
+        if (alpha != 0.0f) csum += src[t * pc.dim + d] * y[d];
+    }
+    float prior = uintBitsToFloat(pc.prior_bits);
+    if (prior != 0.0)
+        sum += prior * log(1.0 + min(counts[t], 1000000u));
+    float contrib = uintBitsToFloat(pc.weight_bits) * sum + alpha * csum;
+    // add=1: the cortex is an additional channel on top of the base memory.
+    // add=0: the cortex is the whole readout and must overwrite stale logits.
+    if (pc.add != 0u) logits[t] += contrib;
+    else logits[t] = contrib;
+}

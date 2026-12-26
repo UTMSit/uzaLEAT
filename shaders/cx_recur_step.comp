@@ -1,0 +1,45 @@
+#version 450
+
+// Persistent recurrent state step (default off, WANDER_RECUR=1).
+// Consumes seg[0..n) new tokens into the persistent state buffer:
+//   s <- decay * s + emb[seg[k]]  for each k
+// then copies s into the cortex state buffer at `offset` (last-position
+// slot) and slot 0 (non-query projection path). The host calls this once
+// per forward with only the tokens not yet consumed, so generation is a
+// true per-token recurrent loop carried in GPU state, not a recomputed
+// window average. Correlation only: leaky sum of embeddings.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer SegBuf { int seg[]; };
+layout(set = 0, binding = 1) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 2) buffer RecurBuf { float recur[]; };
+layout(set = 0, binding = 3) buffer StateBuf { float state[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint dim;
+    uint decay_bits;
+    uint offset;
+} pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    float decay = uintBitsToFloat(pc.decay_bits);
+    uint dmax = min(pc.dim, 256u);
+    float s[256];
+    for (uint d = 0u; d < 256u; ++d) s[d] = d < dmax ? recur[d] : 0.0;
+    for (uint t = 0u; t < pc.n; ++t) {
+        int r1 = seg[t];
+        uint t1 = r1 < 0 ? 0u : uint(r1);
+        uint b1 = t1 * pc.dim;
+        for (uint d = 0u; d < dmax; ++d)
+            s[d] = decay * s[d] + emb[b1 + d];
+    }
+    for (uint d = 0u; d < pc.dim; ++d) {
+        float v = (d < dmax ? s[d] : 0.0);
+        recur[d] = v;
+        state[pc.offset + d] = v;
+        state[d] = v;
+    }
+}

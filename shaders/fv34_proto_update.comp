@@ -1,0 +1,37 @@
+#version 450
+
+// Output-prototype re-estimation: proto[t] becomes the mean of the fast-weight
+// rows whose stored target is t (weighted by nothing but membership; counts
+// only gate empty rows). This is a correlation statistic between stored keys
+// and their target identity. No target-prediction difference, no gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 1) buffer RowTgtBuf { uint row_target[]; };
+layout(set = 0, binding = 2) buffer RowCntBuf { uint row_counts[]; };
+layout(set = 0, binding = 3) buffer AccBuf { int acc[]; };
+layout(set = 0, binding = 4) buffer CntBuf { uint acc_count[]; };
+
+layout(push_constant) uniform Params {
+    uint key_dim;
+    uint dim;
+    uint vocab;
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.key_dim * pc.dim) return;
+    uint r = idx / pc.dim;
+    uint d = idx % pc.dim;
+    if (row_counts[r] == 0u) return;
+    uint t = row_target[r];
+    if (t >= pc.vocab) return;
+    // Rows are int32 fixed-point; accumulate the float value at 256x in a
+    // second fixed-point buffer (the backend has no float atomics).
+    float x = float(mem_bits[idx]) / FIXED_SCALE;
+    atomicAdd(acc[t * pc.dim + d], int(x * 256.0));
+    if (d == 0u) atomicAdd(acc_count[t], 1u);
+}

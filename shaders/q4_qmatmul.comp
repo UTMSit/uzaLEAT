@@ -1,0 +1,32 @@
+// q4_qmatmul: Y[t*N+n] = sum_k X[t*K+k] * dequant(W[n,k]). Same packing as q4_qmatvec.
+// One workgroup per (row n, token t). Used for chunked prefill projections.
+#version 450
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) readonly buffer S { vec2 s[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform Params { uint N; uint K; uint T; uint groups; uint bits; } pc;
+shared float sh[256];
+float deq(uint row, uint k) {
+    uint per = 32u / pc.bits;
+    uint word = w[row * (pc.K / per) + k / per];
+    uint q = (word >> ((k % per) * pc.bits)) & ((1u << pc.bits) - 1u);
+    vec2 ms = s[row * pc.groups + k / 64u];
+    return ms.x + ms.y * float(q);
+}
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    if (row >= pc.N || t >= pc.T) return;
+    uint tid = gl_LocalInvocationID.x;
+    float acc = 0.0;
+    uint base = t * pc.K;
+    for (uint k = tid; k < pc.K; k += 256u) acc += x[base + k] * deq(row, k);
+    sh[tid] = acc; barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) sh[tid] += sh[tid + stride];
+        barrier();
+    }
+    if (tid == 0u) y[t * pc.N + row] = sh[0];
+}

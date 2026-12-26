@@ -1,0 +1,15 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TokBuf { uint tok[]; };
+layout(set = 0, binding = 1) buffer CntBuf { uint cnt[]; };
+
+layout(push_constant) uniform Params { uint n; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    tok[i] = 0xFFFFFFFFu;
+    cnt[i] = 0u;
+}

@@ -1,0 +1,89 @@
+#version 450
+
+// Coalesced closed-form inverse of (G/N + lambda I) by Gauss-Jordan
+// elimination. One workgroup, warps stride over columns of each row so global
+// reads/writes are coalesced. Only correlation moments are used; no gradient,
+// error vector or optimizer.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer GBuf { float amat[]; };
+layout(set = 0, binding = 1) buffer InvBuf { float inv[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint lambda_bits;
+    uint scale_bits;
+} pc;
+
+shared float prow[2048];
+shared float pinv[2048];
+shared uint s_pivot;
+shared uint s_skip;
+shared float s_pval;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5;
+    uint d = pc.dim;
+    float lam = uintBitsToFloat(pc.lambda_bits);
+    float scale = uintBitsToFloat(pc.scale_bits);
+    uint nn = d * d;
+
+    for (uint q = tid; q < nn; q += 256u) {
+        uint r = q / d;
+        uint c = q - r * d;
+        amat[q] = amat[q] * scale + ((r == c) ? lam : 0.0f);
+        inv[q] = (r == c) ? 1.0f : 0.0f;
+    }
+
+    for (uint col = 0u; col < d; ++col) {
+        barrier();
+        if (tid == 0u) {
+            uint pivot = col;
+            float best = abs(amat[col * d + col]);
+            for (uint r = col + 1u; r < d; ++r) {
+                float v = abs(amat[r * d + col]);
+                if (v > best) { best = v; pivot = r; }
+            }
+            s_pivot = pivot;
+            s_skip = best < 1e-20f ? 1u : 0u;
+            s_pval = amat[pivot * d + col];
+        }
+        barrier();
+        if (s_skip != 0u) continue;
+        uint pivot = s_pivot;
+        float pv = s_pval;
+        if (pivot != col) {
+            for (uint j = tid; j < d; j += 256u) {
+                uint ia = col * d + j;
+                uint ib = pivot * d + j;
+                float t = amat[ia]; amat[ia] = amat[ib]; amat[ib] = t;
+                t = inv[ia]; inv[ia] = inv[ib]; inv[ib] = t;
+            }
+        }
+        barrier();
+        for (uint j = tid; j < d; j += 256u) {
+            prow[j] = amat[col * d + j] / pv;
+            pinv[j] = inv[col * d + j] / pv;
+        }
+        barrier();
+        for (uint r = warp; r < d; r += 8u) {
+            if (r == col) continue;
+            float f = amat[r * d + col];
+            if (f == 0.0f) continue;
+            uint base = r * d;
+            for (uint j = lane; j < d; j += 32u) {
+                amat[base + j] -= f * prow[j];
+                inv[base + j] -= f * pinv[j];
+            }
+        }
+        barrier();
+        for (uint j = tid; j < d; j += 256u) {
+            amat[col * d + j] = prow[j];
+            inv[col * d + j] = pinv[j];
+        }
+    }
+    barrier();
+}

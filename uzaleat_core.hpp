@@ -39,9 +39,14 @@ struct CoreConfig {
     std::string model_path;
     bool train_mode = false;
     bool chat_mode = false;
+    bool diag_mode = false;
+    int diag_every = 0;
+    int diag_limit = 0;
     // Machine-readable chat protocol: no ANSI colors, no "> " prompt,
     // newline-delimited generations and a "<<READY>>" sentinel line.
     bool plain_mode = false;
+    bool serve_mode = false;   // --serve: OpenAI-compatible HTTP API (see serve_bridge.cpp)
+    int serve_port = 8080;
 
     size_t hidden_size = 768;
     size_t num_layers = 12;
@@ -64,7 +69,26 @@ struct CoreConfig {
     int num_experts = 6;
     int window_size = 4096;
 
+    // Clean Wander / FLETTOHM v3.2 geometry. These flags are not hybrid
+    // TT/MoE parameters and are passed to the plugin via model_set_config.
+    size_t f3_key_dim = 1048576;
+    size_t f3_dim = 384;
+    int f3_window = 64;
+    int f3_hashes = 2;
+    int f3_route = 32;
+    int f3_eos = 12257;
+    float f3_eta = 0.35f;
+    float f3_decay = 0.9999f;
+
     bool use_gpu = false;
+    // --irtl: learn online while using the model (chat/serve observe path for
+    // any plugin exporting model_observe), save periodically and on exit.
+    bool irtl_mode = false;
+    bool serve_opencode = false;  // --serve-opencode: OpenCode-ready serve defaults
+    bool max_tokens_set = false;
+    int irtl_save_every = 10;  // turns/requests between saves; 0 = exit only
+    bool lr_set = false;
+    bool observe_scale_set = false;
 	bool silent_mode = false;
 	float holdout_percentage = 0.0f;
 	bool autosave = false;
@@ -77,14 +101,17 @@ struct CoreConfig {
 struct ModelSO {
     void* handle = nullptr;
     void (*init)(int,int,int,int,int,int,int,int);
-    float (*train_step)(const int*,const int*,const int*,int,float, ModelMetrics*);
+    float (*train_step)(const int*,const int*,const int*,int,float,ModelMetrics*);
     void (*observe)(const int*,const int*,const int*,int,float, ModelMetrics*);
     int (*generate)(const int*,int,int*,int,float,float);
+    int (*probe_logits)(const int*,int,float*,int);
+    int (*probe_logits_prompt)(const int*,int,int,float*,int);
     void (*save)(const char*);
     void (*load)(const char*);
     size_t (*get_tokenizer_size)();
     void (*get_tokenizer_data)(char*, size_t);
     void (*load_holdout)(const char*);
+    // Optional clean-architecture geometry hook. Host calls it before init.
     void (*set_config)(const char*, double);
 };
 
@@ -175,6 +202,8 @@ private:
     void apply_so_config();
     void train();
     void chat();
+    void diagnose();
+    int serve();
 };
 
 }

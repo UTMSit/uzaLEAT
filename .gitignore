@@ -1,5 +1,4 @@
-# Build outputs (UMK names secret plugin targets, so keep it local too)
-UMK
+# Build outputs
 uzaLEAT
 uzaLEAT*
 *.o
@@ -7,6 +6,9 @@ uzaLEAT*
 *.bin
 *.so
 *.uleat
+*.partial
+__pycache__/
+*.pyc
 *.spv
 *.d
 shaders/*.spv
@@ -28,6 +30,14 @@ aether_gamma.cpp
 *EVANGELION*
 
 # Local training tree, CLI, sessions and private conversational data.
+# SNN experiments/models are local-only too: GitHub carries the core only.
+snn/
+# Secret engine files themselves: local-only, never pushed.
+# (Shader sources and UMK target names are fine to publish.)
+OPENCODE.md
+wander_v34.cpp
+wander_v34.hpp
+ARCHITECTURE_PROOF.md
 from_scratch/
 agent_wand/
 agent_session.log*

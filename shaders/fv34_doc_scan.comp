@@ -1,0 +1,77 @@
+#version 450
+
+// Hebbian document cue scan. Every distinct position-free phrase row in the
+// prompt is collected once per record. No target or error is involved here.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer SeenBuf { uint seen[]; };
+layout(set = 0, binding = 2) buffer TouchedBuf { uint touched[]; };
+layout(set = 0, binding = 3) buffer CounterBuf { uint counter[]; };
+layout(set = 0, binding = 4) buffer SemBuf { uint sem[]; };
+
+layout(push_constant) uniform Params {
+    uint prompt_len;
+    uint key_dim;
+    uint vocab;
+    uint stamp;
+    uint semantic;
+} pc;
+
+const uint SEM_K = 8u;
+
+uint phrase_slot(uint ctid, uint prev1, uint prev2) {
+    uint p1 = prev1 < pc.vocab ? prev1 : 0u;
+    uint p2 = prev2 < pc.vocab ? prev2 : 0u;
+    uint x;
+    if (pc.semantic == 0u) {
+        x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+          + p2 * 0xC2B2AE35u + 0x27D4EB2Fu;
+    } else {
+        uint s0 = sem[ctid * SEM_K + 2u];
+        uint s1 = sem[p1 * SEM_K + 3u];
+        uint s2 = sem[p2 * SEM_K + 4u];
+        x = s0 ^ (s1 * 0x85EBCA6Bu) ^ (s2 * 0xC2B2AE35u) ^ 0x27D4EB2Fu;
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+uint atomic_append() {
+    uint old = counter[0];
+    for (int tries = 0; tries < 64; ++tries) {
+        uint prev = atomicCompSwap(counter[0], old, old + 1u);
+        if (prev == old) return old;
+        old = prev;
+    }
+    return 0u;
+}
+
+bool claim_slot(uint slot) {
+    uint old = seen[slot];
+    for (int tries = 0; tries < 64; ++tries) {
+        if (old == pc.stamp) return false;
+        uint prev = atomicCompSwap(seen[slot], old, pc.stamp);
+        if (prev == old) return true;
+        old = prev;
+    }
+    return false;
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.prompt_len) return;
+    int raw = inp[p];
+    if (raw < 0) return;
+    uint ctid = uint(raw);
+    if (ctid >= pc.vocab) return;
+    uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+    uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+    uint slot = phrase_slot(ctid, prev1, prev2);
+    if (claim_slot(slot)) touched[atomic_append()] = slot;
+}

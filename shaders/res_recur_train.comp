@@ -1,0 +1,95 @@
+#version 450
+
+// Fixed-random sparse nonlinear leaky reservoir state (training).
+// One workgroup per training example. Each token updates the reservoir:
+//   pre_d = bias[d] + in_gain * emb(tok, d) + sum_j wres[j,d] * s[nbr_j(d)]
+//   s_d   = (1 - alpha_d) * s_d + alpha_d * tanh(pre_d)
+// Neighbors are fixed ring offsets (mixing + delayed recurrence), weights and
+// token embedding are deterministic fixed random values. Sparse update avoids
+// dense per-token matvec latency and long-sequence GPU watchdog timeouts.
+// No gradient, target, error vector or optimizer is formed here.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TokBuf { int tok[]; };
+layout(set = 0, binding = 1) buffer OffBuf { uint offs[]; };
+layout(set = 0, binding = 2) buffer StateBuf { float states[]; };
+layout(set = 0, binding = 3) buffer WResBuf { float wres[]; };
+layout(set = 0, binding = 4) buffer WInBuf { float win[]; };
+layout(set = 0, binding = 5) buffer BiasBuf { float bias[]; };
+
+layout(push_constant) uniform Params {
+    uint D;
+    uint E;
+    uint vocab;
+    uint alpha_bits;
+    uint ts;
+} pc;
+
+shared float sh_s[1024];
+
+const int JS = 8;
+const int OFFS[8] = int[8](1, -1, 7, -7, 19, -19, 43, -43);
+
+float emb_val(uint tk, uint e) {
+    uint h = tk * 0x9E3779B1u ^ (e + 1u) * 0x85EBCA77u;
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return float(h & 0x00FFFFFFu) * (2.0 / 16777216.0) - 1.0;
+}
+
+float chan_alpha(float base, uint d, uint D, uint ts) {
+    if (ts == 0u) return base;
+    uint g = (d * 4u) / D;
+    float mul = g == 0u ? 2.5 : (g == 1u ? 1.0 : (g == 2u ? 0.25 : 0.05));
+    float a = base * mul;
+    return clamp(a, 0.002, 0.85);
+}
+
+void main() {
+    if (pc.D > 1024u) return;
+    uint eid = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.D;
+    uint s0 = offs[eid];
+    uint s1 = offs[eid + 1u];
+    if (s1 <= s0) return;
+
+    float alpha = uintBitsToFloat(pc.alpha_bits);
+    for (uint d = tid; d < D; d += 256u) sh_s[d] = 0.0f;
+    barrier();
+
+    for (uint t = s0; t < s1; ++t) {
+        int raw = tok[t];
+        uint tk = raw < 0 ? 0u : uint(raw);
+        if (tk >= pc.vocab) tk = 0u;
+
+        float nv[4];
+        float av[4];
+        uint cnt = 0u;
+        for (uint d = tid; d < D; d += 256u) {
+            float pre = bias[d] + emb_val(tk, d);
+            for (int j = 0; j < JS; ++j) {
+                int nb = int(d) + OFFS[j];
+                nb %= int(D);
+                if (nb < 0) nb += int(D);
+                pre += wres[uint(j) * D + d] * sh_s[uint(nb)];
+            }
+            nv[cnt] = tanh(pre);
+            av[cnt] = chan_alpha(alpha, d, D, pc.ts);
+            ++cnt;
+        }
+        barrier();
+
+        cnt = 0u;
+        for (uint d = tid; d < D; d += 256u) {
+            float a = av[cnt];
+            float v = (1.0f - a) * sh_s[d] + a * nv[cnt];
+            ++cnt;
+            sh_s[d] = v;
+            states[t * D + d] = v;
+        }
+        barrier();
+    }
+}

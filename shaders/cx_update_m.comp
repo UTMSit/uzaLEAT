@@ -1,0 +1,27 @@
+#version 450
+
+// M = C * G^-1. C and G are correlation moments collected from the corpus.
+// This is a closed-form moment solve, not gradient descent.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer CBuf { float cmat[]; };
+layout(set = 0, binding = 1) buffer InvBuf { float inv[]; };
+layout(set = 0, binding = 2) buffer MBuf { float mmat[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint scale_bits;
+} pc;
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= pc.dim * pc.dim) return;
+    uint b = q / pc.dim;
+    uint a = q % pc.dim;
+    float sum = 0.0;
+    for (uint c = 0u; c < pc.dim; ++c)
+        sum += cmat[b * pc.dim + c] * uintBitsToFloat(pc.scale_bits)
+               * inv[c * pc.dim + a];
+    mmat[q] = sum;
+}

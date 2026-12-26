@@ -1,0 +1,39 @@
+#version 450
+
+// Cortex state: exponentially weighted sum of token embeddings in a local
+// window. Pure correlation representation; no target or error term.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 2) buffer StateBuf { float state[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint vocab;
+    uint dim;
+    uint window;
+    uint decay_bits;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.n * pc.dim;
+    if (idx >= total) return;
+    uint i = idx / pc.dim;
+    uint d = idx % pc.dim;
+    float decay = uintBitsToFloat(pc.decay_bits);
+    float sum = 0.0;
+    float wsum = 0.0;
+    float w = 1.0;
+    for (uint k = 0u; k < pc.window && k <= i; ++k) {
+        int raw = inp[i - k];
+        uint t = raw < 0 ? 0u : uint(raw);
+        if (t >= pc.vocab) t = 0u;
+        sum += w * emb[t * pc.dim + d];
+        wsum += w;
+        w *= decay;
+    }
+    state[idx] = sum / max(wsum, 1e-12);
+}

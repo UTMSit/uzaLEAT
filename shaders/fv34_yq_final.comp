@@ -1,0 +1,22 @@
+#version 450
+
+// Finalise the content-addressable recall: yq[d] = acc[d] / count.
+// acc holds the summed rows scaled by qvec (fixed point); the count is the
+// number of rows that passed the router threshold.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer AccBuf { int acc[]; };
+layout(set = 0, binding = 1) buffer CntBuf { uint acc_count[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    float c = float(max(acc_count[0], 1u));
+    y[d] = float(acc[d]) / (1024.0 * c);
+}

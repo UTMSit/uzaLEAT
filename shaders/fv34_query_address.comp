@@ -1,0 +1,153 @@
+#version 450
+
+// Per-query-token addressing with a count-based router. One WORKGROUP per
+// query n-gram: threads stride over the searchable context together, each
+// keeping its best occurrence, then a shared-memory reduction picks the
+// occurrence whose fast-weight row is the most specific (lowest write count;
+// most recent wins ties). Saturated boilerplate rows lose to rare ones.
+// The gate weight is the IDF of the query n-gram. Exact token equality and
+// write counts only; no target, error or gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer QueryBuf { int query[]; };
+layout(set = 0, binding = 2) buffer BestBuf { uint best_pos[]; };
+layout(set = 0, binding = 3) buffer GateBuf { float gate[]; };
+layout(set = 0, binding = 4) buffer CountBuf { uint counts[]; };
+layout(set = 0, binding = 5) buffer RowCntBuf { uint row_counts[]; };
+layout(set = 0, binding = 6) buffer SlotBuf { uint slots[]; };
+layout(set = 0, binding = 7) buffer HashBuf { uint ctx_hash[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint query_len;
+    uint ngram_len;
+    uint search_end;  // positions >= this are the question itself; skip
+    uint vocab;
+    uint key_dim;
+    uint order;       // must match the readout's key family
+    uint multiscale;  // 1 = rank short matches by long-scale agreement
+} pc;
+
+const uint PRIMES[8] = uint[8](0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du,
+                              0x27D4EB2Fu, 0x165667B1u, 0xD3A2646Cu,
+                              0xFD7046C5u, 0xB55A4F09u);
+
+uint long_mix(uint p) {
+    uint x = 0x27D4EB2Fu;
+    uint off = 0u;
+    for (uint k = 0u; k < pc.order; ++k) {
+        int raw = (p >= off) ? inp[p - off] : 0;
+        uint t = raw < 0 ? 0u : uint(raw);
+        x = x * 0x9E3779B9u + t + 0x85EBCA6Bu;
+        off = off == 0u ? 1u : off * 2u;
+    }
+    return x;
+}
+
+uint context_slot(uint p) {
+    int raw = inp[p];
+    uint ctid = raw < 0 ? 0u : uint(raw);
+    uint p1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+    uint x;
+    if (pc.order == 0u) {
+        // h=0 formula with off=0, as the readout uses it.
+        x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu + 0x27D4EB2Fu;
+    } else {
+        // h=1 formula with the long-context key, as the readout uses it.
+        uint p2 = long_mix(p);
+        x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+          + p2 * 0xC2B2AE35u + 0x27D4EB2Fu;
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+shared float s_score[256];
+shared uint s_pos[256];
+
+void main() {
+    uint qi = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (qi >= pc.query_len) return;
+    uint n = max(pc.ngram_len, 2u);
+    if (tid == 0u) {
+        gate[qi] = 0.0f;
+        best_pos[qi] = 0xFFFFFFFFu;
+    }
+    if (qi + n > pc.query_len) return;
+    float ilog = 0.0f;
+    for (uint j = 0u; j < n; ++j) {
+        int t = query[qi + j];
+        if (t < 0) return;
+        uint tidx = uint(t);
+        if (tidx < pc.vocab) ilog += log(1.0f + float(counts[tidx]));
+    }
+    uint end = min(pc.search_end, pc.ctx_len);
+    if (end < n) return;
+    uint qh = 0u;
+    for (uint j = 0u; j < n; ++j) {
+        int t = query[qi + j];
+        uint tidx = t < 0 ? 0u : uint(t);
+        qh += (tidx + 1u) * PRIMES[j];
+    }
+    // Multi-scale key: the long-order hash over the same query tokens, when
+    // the query has enough history. This mirrors long_mix(p) exactly, so a
+    // position can agree at both the short and the long scale. Both scales are
+    // already stored by the write path (h=0 short, h=1 long).
+    bool have_long = pc.order > 0u;
+    uint qlong = 0x27D4EB2Fu;
+    if (have_long) {
+        uint qoff = 0u;
+        for (uint k = 0u; k < pc.order; ++k) {
+            uint idx = qi + n - 1u;
+            int t = idx >= qoff ? query[idx - qoff] : 0;
+            uint ti = t < 0 ? 0u : uint(t);
+            qlong = qlong * 0x9E3779B9u + ti + 0x85EBCA6Bu;
+            qoff = qoff == 0u ? 1u : qoff * 2u;
+        }
+    }
+    float best = -1.0f;
+    uint bp = 0xFFFFFFFFu;
+    for (uint p = tid; p + n <= end; p += 256u) {
+        if (ctx_hash[p] != qh) continue;
+        bool same = true;
+        for (uint j = 0u; j < n; ++j) {
+            if (inp[p + j] != query[qi + j]) { same = false; break; }
+        }
+        if (!same) continue;
+        uint slot = context_slot(p + n - 1u);
+        float score = 1.0f / (1.0f + float(row_counts[slot]));
+        // Long-scale agreement outranks a short-only match: the same query
+        // position is supported by a more specific stored key.
+        if (have_long && pc.multiscale != 0u && long_mix(p + n - 1u) == qlong)
+            score += 1.0f;
+        uint pos = p + n - 1u;
+        // Most recent wins ties, matching the serial backward scan.
+        if (score > best || (score == best && pos > bp)) { best = score; bp = pos; }
+    }
+    s_score[tid] = best;
+    s_pos[tid] = bp;
+    barrier();
+    for (uint step = 128u; step > 0u; step >>= 1u) {
+        if (tid < step) {
+            float os = s_score[tid + step];
+            uint op = s_pos[tid + step];
+            if (os > s_score[tid] || (os == s_score[tid] && op > s_pos[tid])) {
+                s_score[tid] = os;
+                s_pos[tid] = op;
+            }
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        best_pos[qi] = s_pos[0];
+        slots[qi] = s_pos[0] != 0xFFFFFFFFu ? context_slot(s_pos[0]) : 0u;
+        if (s_pos[0] != 0xFFFFFFFFu) gate[qi] = 1.0f / max(1.0f, ilog);
+    }
+}

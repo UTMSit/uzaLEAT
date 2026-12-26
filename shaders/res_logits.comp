@@ -1,0 +1,42 @@
+#version 450
+
+// Reservoir next-token logits: logits[v] = weight * W[v] . z, computed with
+// one warp per vocabulary row for coalesced reads of W. overwrite=1 makes the
+// reservoir the sole channel; 0 adds to prior logits.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer WBuf { float wmat[]; };
+layout(set = 0, binding = 1) buffer FeatBuf { float feats[]; };
+layout(set = 0, binding = 2) buffer LogitBuf { float logits[]; };
+
+layout(push_constant) uniform Params {
+    uint F;
+    uint vocab;
+    uint weight_bits;
+    uint overwrite;
+} pc;
+
+shared float sh[8][32];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = tid >> 5;
+    uint lane = tid & 31u;
+    uint v = gl_WorkGroupID.x * 8u + warp;
+    float sum = 0.0f;
+    if (v < pc.vocab) {
+        uint base = v * pc.F;
+        for (uint f = lane; f < pc.F; f += 32u)
+            sum += wmat[base + f] * feats[f];
+    }
+    sh[warp][lane] = sum;
+    barrier();
+    if (lane == 0u && v < pc.vocab) {
+        float tot = 0.0f;
+        for (uint i = 0u; i < 32u; ++i) tot += sh[warp][i];
+        float contrib = uintBitsToFloat(pc.weight_bits) * tot;
+        if (pc.overwrite != 0u) logits[v] = contrib;
+        else logits[v] += contrib;
+    }
+}

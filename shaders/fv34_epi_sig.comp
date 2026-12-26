@@ -1,0 +1,40 @@
+#version 450
+
+// Build a compact Bloom signature of a prompt. This is a deterministic
+// projection of token co-occurrences, not a learned or error-derived signal.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer MaskBuf { int mask[]; };
+layout(set = 0, binding = 2) buffer SigBuf { uint sig[]; };
+
+layout(push_constant) uniform Params {
+    uint seq_len;
+    uint vocab;
+    uint use_mask;
+} pc;
+
+void add_feature(uint tid, uint prev) {
+    uint h = tid * 0x9E3779B9u + prev * 0x85EBCA6Bu;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    uint w = h & 63u;
+    uint b = (h >> 6) & 31u;
+    atomicOr(sig[w], 1u << b);
+}
+
+void main() {
+    uint p = gl_GlobalInvocationID.x;
+    if (p >= pc.seq_len) return;
+    if (pc.use_mask != 0u && mask[p] != 0) return;
+    int raw = inp[p];
+    if (raw < 0) return;
+    uint tid = uint(raw);
+    if (tid >= pc.vocab) return;
+    uint prev = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+    if (prev >= pc.vocab) prev = 0u;
+    add_feature(tid, prev);
+    add_feature(tid, 0u);
+}

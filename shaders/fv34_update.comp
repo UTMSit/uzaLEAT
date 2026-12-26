@@ -1,0 +1,258 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer TgtBuf { int tgt[]; };
+layout(set = 0, binding = 2) buffer MaskBuf { int mask[]; };
+layout(set = 0, binding = 3) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 4) buffer ProtoBuf { float proto[]; };
+layout(set = 0, binding = 5) buffer CountBuf { uint counts[]; };
+layout(set = 0, binding = 6) buffer SemBuf { uint sem[]; };
+layout(set = 0, binding = 7) buffer RowCountBuf { uint row_counts[]; };
+layout(set = 0, binding = 8) buffer RowTargetBuf { uint row_target[]; };
+
+layout(push_constant) uniform Params {
+    uint seq_len;
+    uint window;
+    uint hashes;
+    uint key_dim;
+    uint dim;
+    uint eos;
+    uint eta_bits;
+    uint vocab;
+    uint route;
+    uint base_offset;
+    uint semantic;
+    uint global_phrase;
+    uint global_samples;
+    uint order;
+    uint self_back;
+    uint span_fwd;  // extra future tokens stored per key; 0 = immediate next only
+    uint back_tokens;  // preceding tokens stored under a separately salted key
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+const float PHRASE_WEIGHT = 0.5;
+
+const uint SEM_K = 8u;
+
+uint context_slot(uint ctid, uint prev1, uint prev2, uint off, uint h) {
+    uint p1 = prev1 < pc.vocab ? prev1 : 0u;
+    uint p2 = prev2 < pc.vocab ? prev2 : 0u;
+    uint x;
+    if (pc.semantic == 0u) {
+        if (h == 0u) {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + p2 * 0xC2B2AE35u + h * 0x27D4EB2Fu;
+        }
+    } else {
+        if (h == 0u) {
+            uint s = sem[ctid * SEM_K + (off % SEM_K)];
+            x = s + p1 * 0x85EBCA6Bu + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            uint s0 = sem[ctid * SEM_K + 2u];
+            uint s1 = sem[p1 * SEM_K + 3u];
+            uint s2 = sem[p2 * SEM_K + 4u];
+            x = s0 ^ (s1 * 0x85EBCA6Bu) ^ (s2 * 0xC2B2AE35u)
+              ^ (h * 0x27D4EB2Fu);
+        }
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+// Content hash over a geometric multi-scale window ending at p: offsets
+// 0,1,2,4,8,... so one key mixes tokens from several distances instead of
+// only the last pc.order consecutive ones (order controls how many).
+// order=0 disables it and the h=1 channel keeps the 3-token key, so old
+// checkpoints stay valid.
+uint long_mix(uint p) {
+    uint x = 0x27D4EB2Fu;
+    uint off = 0u;
+    for (uint k = 0u; k < pc.order; ++k) {
+        int raw = (p >= off) ? inp[p - off] : 0;
+        uint t = raw < 0 ? 0u : uint(raw);
+        x = x * 0x9E3779B9u + t + 0x85EBCA6Bu;
+        off = off == 0u ? 1u : off * 2u;
+    }
+    return x;
+}
+
+float hash_weight(uint h) {
+    return h == 0u ? 1.0 : PHRASE_WEIGHT;
+}
+
+uint global_offset(uint gi) {
+    // Dense tail covers the question and all options, then sparse samples
+    // reach the 250k context floor.
+    if (gi < 128u) return gi;
+    if (gi < 160u) return 128u + 4u * (gi - 128u);
+    if (gi < 176u) return 512u << (gi - 160u);
+    return 32768u + 32768u * (gi - 176u);
+}
+
+void atomic_add_hebbian(uint idx, float hebb) {
+            atomicAdd(mem_bits[idx], int(hebb * FIXED_SCALE));
+}
+
+void atomic_inc(uint idx) {
+    uint old = counts[idx];
+    for (int tries = 0; tries < 64; ++tries) {
+        uint prev = atomicCompSwap(counts[idx], old, old + 1u);
+        if (prev == old) return;
+        old = prev;
+    }
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.seq_len) return;
+    if (mask[i] == 0) return;
+
+    uint tid = uint(tgt[i]);
+    // Keep pc.eos in the push block (layout stability) without masking it.
+    if (tid >= pc.vocab || pc.eos == 0xFFFFFFFFu) return;
+
+    uint n = pc.base_offset + i + 1u;
+    uint span = min(n, pc.window);
+    uint channels = pc.hashes;
+    uint limit = min(pc.route, span * channels);
+
+    // Match the readout normalizer exactly: only slots that can be written
+    // should contribute to the norm. The previous full-span norm diluted the
+    // stored prototype whenever route < span * hashes.
+    float norm2 = 0.0;
+    uint used_norm = 0;
+    for (uint q = 0; q < span && used_norm < limit; ++q) {
+        float w = exp(-float(q) / float(pc.window));
+        for (uint h = 0; h < channels && used_norm < limit; ++h) {
+            float hw = hash_weight(h) * w;
+            norm2 += hw * hw;
+            ++used_norm;
+        }
+    }
+    float inv_norm = inversesqrt(max(norm2, 1e-12));
+    uint used = 0;
+    float eta = uintBitsToFloat(pc.eta_bits);
+
+    for (uint off = 0; off < span && used < limit; ++off) {
+        // The chunk is uploaded at buffer offset 0, so buffer reads must be
+        // chunk-local: inp[0] is the token at base_offset. Using the global
+        // position here read past the uploaded span for every chunk after the
+        // first, so only the first ~2k tokens of a long prompt were stored
+        // under their real keys.
+        if (off > i) break;
+        uint p = i - off;
+        int raw = inp[p];
+        if (raw < 0) continue;
+        uint ctid = uint(raw);
+        if (ctid >= pc.vocab) continue;
+        uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+        uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+        if (pc.order > 0u) prev2 = long_mix(p);
+
+        float w = exp(-float(off) / float(pc.window));
+        for (uint h = 0; h < channels && used < limit; ++h) {
+            uint slot = context_slot(ctid, prev1, prev2, off, h);
+            uint base = slot * pc.dim;
+            uint vbase = tid * pc.dim;
+            float hw = hash_weight(h) * w * inv_norm;
+            for (uint d = 0; d < pc.dim; ++d) {
+                atomic_add_hebbian(base + d, eta * hw * proto[vbase + d]);
+            }
+            // Multi-token value: also carry the next few tokens with decaying
+            // weight, so a matched position can surface content slightly
+            // beyond its immediate successor. Correlation writes only.
+            if (pc.span_fwd > 0u) {
+                for (uint s = 1u; s <= pc.span_fwd; ++s) {
+                    uint q = p + 1u + s;
+                    if (q >= pc.seq_len) break;
+                    int rawf = inp[q];
+                    uint vt = rawf < 0 ? 0u : uint(rawf);
+                    if (vt >= pc.vocab) continue;
+                    float fw = eta * hw * 0.5f / float(s);
+                    uint fbase = vt * pc.dim;
+                    for (uint d = 0; d < pc.dim; ++d)
+                        atomic_add_hebbian(base + d, fw * proto[fbase + d]);
+                }
+            }
+            // Self-association: the same key also correlates with the tokens
+            // present at this position (and a few before it), so a query that
+            // matches here can retrieve the matched content itself, not only
+            // its continuation. Written under the channel the query path
+            // reads (h=1 when a long key is active, else h=0), with half the
+            // forward association weight.
+            uint self_h = pc.order > 0u ? 1u : 0u;
+            if (pc.self_back > 0u && h == self_h) {
+                for (uint k = 0u; k <= pc.self_back && k <= p; ++k) {
+                    int rawb = inp[p - k];
+                    uint bt = rawb < 0 ? 0u : uint(rawb);
+                    if (bt >= pc.vocab) continue;
+                    float bw = (k == 0u ? 1.0f : 0.5f / float(k)) * 0.5f;
+                    uint bbase = bt * pc.dim;
+                    for (uint d = 0; d < pc.dim; ++d) {
+                        atomic_add_hebbian(base + d,
+                                           eta * hw * bw * proto[bbase + d]);
+                    }
+                }
+            }
+            atomicAdd(row_counts[slot], 1u);
+            row_target[slot] = tid;
+            // Backward-association channel: a separately salted key at this
+            // position stores the tokens that PRECEDE it, so matching the
+            // description can surface the entity it refers to.
+            if (pc.back_tokens > 0u && h == 0u) {
+                uint bslot = context_slot(ctid, prev1, prev2, off, 2u);
+                uint bbase = bslot * pc.dim;
+                for (uint k = 1u; k <= pc.back_tokens && k <= p; ++k) {
+                    int rawb = inp[p - k];
+                    uint bt = rawb < 0 ? 0u : uint(rawb);
+                    if (bt >= pc.vocab) continue;
+                    float bw = 0.5f / float(k);
+                    uint tb = bt * pc.dim;
+                    for (uint d = 0; d < pc.dim; ++d)
+                        atomic_add_hebbian(bbase + d, eta * hw * bw * proto[tb + d]);
+                }
+                atomicAdd(row_counts[bslot], 1u);
+                row_target[bslot] = ctid;
+            }
+            ++used;
+        }
+    }
+
+    // Optional whole-prompt use of the existing v3.4 position-free phrase
+    // key family (hash 1). Writes the same Hebbian correlation with sampled
+    // context positions so every part of a prompt can cue the answer.
+    if (pc.global_phrase != 0u && i > 0u) {
+        uint gs = min(pc.global_samples, 184u);
+        uint vbase = tid * pc.dim;
+        for (uint gi = 0u; gi < gs; ++gi) {
+            uint off = global_offset(gi);
+            if (off >= n || off > i) break;
+            uint p = i - off;
+            int raw = inp[p];
+            if (raw < 0) continue;
+            uint ctid = uint(raw);
+            if (ctid >= pc.vocab) continue;
+            uint p1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+            uint p2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+            uint slot = context_slot(ctid, p1, p2, 0u, 1u);
+            uint base = slot * pc.dim;
+            for (uint d = 0; d < pc.dim; ++d) {
+                atomic_add_hebbian(base + d, eta * PHRASE_WEIGHT * 0.35 * proto[vbase + d]);
+            }
+            atomicAdd(row_counts[slot], 1u);
+            row_target[slot] = tid;
+        }
+    }
+
+    atomic_inc(tid);
+}

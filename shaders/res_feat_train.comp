@@ -1,0 +1,220 @@
+#version 450
+
+// Fixed feature lift for the reservoir readout (training). One workgroup per
+// token position. Layout of z_t (F floats):
+//   z = [ h_t (D), h_prompt (D), tok_feat(cur) (EC),
+//         prompt_bag (PB), bigram_feat(prev,cur) (BG),
+//         tanh(P [h_t; h_prompt; cur; bag; prevcur] + b) (NL),
+//         h_t * h_prompt (D, optional), 1 ]
+// All projection weights are fixed random; no gradient or trained recurrent
+// weights.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer StateBuf { float states[]; };
+layout(set = 0, binding = 1) buffer TokBuf { int tok[]; };
+layout(set = 0, binding = 2) buffer FeatBuf { float feats[]; };
+layout(set = 0, binding = 3) buffer PBuf { float pmat[]; };
+layout(set = 0, binding = 4) buffer BnlBuf { float bnl[]; };
+layout(set = 0, binding = 5) buffer SnapBuf { uint snap_idx[]; };
+layout(set = 0, binding = 6) buffer PbagBuf { float pbag_all[]; };
+layout(set = 0, binding = 7) buffer PrevBuf { int prev_tok[]; };
+layout(set = 0, binding = 8) buffer Prev2Buf { int prev2_tok[]; };
+layout(set = 0, binding = 9) buffer StartBuf { uint start_idx[]; };
+
+layout(push_constant) uniform Params {
+    uint D;
+    uint NL;
+    uint EC;
+    uint F;
+    uint total;
+    uint vocab;
+    uint K;
+    uint bilin;
+    uint PB;
+    uint BG;
+    uint TG;
+    uint DLY;
+} pc;
+
+shared float sh_h[512];
+shared float sh_p[512];
+shared float sh_e[1024];
+shared float sh_bag[1024];
+shared float sh_bg[1024];
+shared float sh_pt[1024];
+shared float sh_tg[1024];
+shared float sh_d1[512];
+shared float sh_d2[512];
+shared float sh_d4[512];
+
+float emb_val(uint tk, uint e) {
+    uint h = tk * 0x9E3779B1u ^ (e + 1u) * 0x85EBCA77u;
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return float(h & 0x00FFFFFFu) * (2.0 / 16777216.0) - 1.0;
+}
+
+uint mix32(uint h) {
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return h;
+}
+
+float token_feat(uint tk, uint e, uint W, uint K) {
+    if (K == 0u) return emb_val(tk, e);
+    uint mask = W - 1u;
+    float fs = sqrt(float(W) / (3.0f * float(K)));
+    for (uint s = 0u; s < K; ++s) {
+        uint h = mix32(tk * 0x9E3779B1u ^ (s + 1u) * 0x85EBCA77u);
+        if ((h & mask) == e) return fs;
+    }
+    return 0.0f;
+}
+
+float pair_feat(uint a, uint b, uint e, uint W, uint K) {
+    if (K == 0u) {
+        uint h = mix32(a * 0x9E3779B1u ^ (b + 0x9E37u) * 0x85EBCA77u ^
+                       (e + 11u) * 0xC2B2AE3Du);
+        return float(h & 0x00FFFFFFu) * (2.0 / 16777216.0) - 1.0;
+    }
+    uint mask = W - 1u;
+    float fs = sqrt(float(W) / (3.0f * float(K)));
+    for (uint s = 0u; s < K; ++s) {
+        uint h = mix32(a * 0x9E3779B1u ^ (b + 0x9E37u) * 0x85EBCA77u ^
+                       (s + 1u) * 0xC2B2AE3Du);
+        if ((h & mask) == e) return fs;
+    }
+    return 0.0f;
+}
+
+
+float trigram_feat(uint a, uint b, uint c, uint e, uint W, uint K) {
+    if (K == 0u) {
+        uint h = mix32(a * 0x9E3779B1u ^ b * 0x85EBCA77u ^ c * 0x27D4EB2Fu ^
+                       (e + 23u) * 0xC2B2AE3Du);
+        return float(h & 0x00FFFFFFu) * (2.0 / 16777216.0) - 1.0;
+    }
+    uint mask = W - 1u;
+    float fs = sqrt(float(W) / (3.0f * float(K)));
+    for (uint s = 0u; s < K; ++s) {
+        uint h = mix32(a * 0x9E3779B1u ^ b * 0x85EBCA77u ^ c * 0x27D4EB2Fu ^
+                       (s + 1u) * 0x165667B1u);
+        if ((h & mask) == e) return fs;
+    }
+    return 0.0f;
+}
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.total) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.D;
+    uint NL = pc.NL;
+    uint EC = pc.EC;
+    uint PB = pc.PB;
+    uint BG = pc.BG;
+    uint TG = pc.TG;
+    uint snap = snap_idx[t];
+    for (uint d = tid; d < D; d += 256u) {
+        sh_h[d] = states[t * D + d] * 3.0f;
+        sh_p[d] = states[snap * D + d] * 3.0f;
+    }
+    int raw = tok[t];
+    uint tk = raw < 0 ? 0u : uint(raw);
+    if (tk >= pc.vocab) tk = 0u;
+    int praw = prev_tok[t];
+    uint pk = praw < 0 ? 0u : uint(praw);
+    if (pk >= pc.vocab) pk = 0u;
+    int p2raw = prev2_tok[t];
+    uint p2k = p2raw < 0 ? 0u : uint(p2raw);
+    if (p2k >= pc.vocab) p2k = 0u;
+    for (uint e = tid; e < EC; e += 256u)
+        sh_e[e] = token_feat(tk, e, EC, pc.K);
+    for (uint e = tid; e < PB; e += 256u)
+        sh_bag[e] = pbag_all[snap * PB + e];
+    for (uint e = tid; e < BG; e += 256u)
+        sh_bg[e] = pair_feat(pk, tk, e, BG, pc.K);
+    for (uint e = tid; e < EC; e += 256u)
+        sh_pt[e] = token_feat(pk, e, EC, pc.K);
+    for (uint e = tid; e < TG; e += 256u)
+        sh_tg[e] = trigram_feat(p2k, pk, tk, e, TG, pc.K);
+    uint st = start_idx[t];
+    for (uint d = tid; d < D; d += 256u) {
+        sh_d1[d] = (pc.DLY != 0u && t >= st + 1u) ? states[(t - 1u) * D + d] * 3.0f : 0.0f;
+        sh_d2[d] = (pc.DLY != 0u && t >= st + 2u) ? states[(t - 2u) * D + d] * 3.0f : 0.0f;
+        sh_d4[d] = (pc.DLY != 0u && t >= st + 4u) ? states[(t - 4u) * D + d] * 3.0f : 0.0f;
+    }
+    barrier();
+
+    uint base = t * pc.F;
+    uint off = 0u;
+    for (uint d = tid; d < D; d += 256u)
+        feats[base + off + d] = sh_h[d];
+    off += D;
+    for (uint d = tid; d < D; d += 256u)
+        feats[base + off + d] = sh_p[d];
+    off += D;
+    for (uint e = tid; e < EC; e += 256u)
+        feats[base + off + e] = sh_e[e];
+    off += EC;
+    for (uint e = tid; e < PB; e += 256u)
+        feats[base + off + e] = sh_bag[e];
+    off += PB;
+    for (uint e = tid; e < BG; e += 256u)
+        feats[base + off + e] = sh_bg[e];
+    off += BG;
+    for (uint e = tid; e < EC; e += 256u)
+        feats[base + off + e] = sh_pt[e];
+    off += EC;
+    for (uint e = tid; e < TG; e += 256u)
+        feats[base + off + e] = sh_tg[e];
+    off += TG;
+    if (pc.DLY != 0u) {
+        for (uint d = tid; d < D; d += 256u)
+            feats[base + off + d] = sh_d1[d];
+        off += D;
+        for (uint d = tid; d < D; d += 256u)
+            feats[base + off + d] = sh_d2[d];
+        off += D;
+        for (uint d = tid; d < D; d += 256u)
+            feats[base + off + d] = sh_d4[d];
+        off += D;
+    }
+    for (uint j = tid; j < NL; j += 256u) {
+        float pre = bnl[j];
+        uint k = 0u;
+        for (uint i = 0u; i < D; ++i) pre += pmat[(k + i) * NL + j] * sh_h[i];
+        k += D;
+        for (uint i = 0u; i < D; ++i) pre += pmat[(k + i) * NL + j] * sh_p[i];
+        k += D;
+        for (uint i = 0u; i < EC; ++i) pre += pmat[(k + i) * NL + j] * sh_e[i];
+        k += EC;
+        for (uint i = 0u; i < PB; ++i) pre += pmat[(k + i) * NL + j] * sh_bag[i];
+        k += PB;
+        for (uint i = 0u; i < BG; ++i) pre += pmat[(k + i) * NL + j] * sh_bg[i];
+        k += BG;
+        for (uint i = 0u; i < EC; ++i) pre += pmat[(k + i) * NL + j] * sh_pt[i];
+        k += EC;
+        for (uint i = 0u; i < TG; ++i) pre += pmat[(k + i) * NL + j] * sh_tg[i];
+        k += TG;
+        if (pc.DLY != 0u) {
+            for (uint i = 0u; i < D; ++i) pre += pmat[(k + i) * NL + j] * sh_d1[i];
+            k += D;
+            for (uint i = 0u; i < D; ++i) pre += pmat[(k + i) * NL + j] * sh_d2[i];
+            k += D;
+            for (uint i = 0u; i < D; ++i) pre += pmat[(k + i) * NL + j] * sh_d4[i];
+            k += D;
+        }
+        feats[base + off + j] = tanh(pre);
+    }
+    off += NL;
+    if (pc.bilin != 0u) {
+        for (uint d = tid; d < D; d += 256u)
+            feats[base + off + d] = sh_h[d] * sh_p[d] * 2.25f;
+        off += D;
+    }
+    if (tid == 0u) feats[base + pc.F - 1u] = 1.0f;
+}

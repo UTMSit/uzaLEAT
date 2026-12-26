@@ -1,0 +1,39 @@
+#version 450
+
+// Cortex correlation statistics. G = sum s s^T, C = sum e(next) s^T.
+// Both are sufficient statistics for a closed-form correlation solve; they
+// contain no target-prediction difference, gradient or error vector.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer StateBuf { float state[]; };
+layout(set = 0, binding = 1) buffer TgtBuf { int tgt[]; };
+layout(set = 0, binding = 2) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 3) buffer GBuf { float gmat[]; };
+layout(set = 0, binding = 4) buffer CBuf { float cmat[]; };
+
+layout(push_constant) uniform Params {
+    uint len;
+    uint dim;
+    uint vocab;
+} pc;
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    if (q >= pc.dim * pc.dim) return;
+    uint a = q / pc.dim;   // state coordinate
+    uint b = q % pc.dim;   // target-embedding coordinate
+    float gs = 0.0;
+    float cs = 0.0;
+    for (uint i = 0u; i < pc.len; ++i) {
+        int raw = tgt[i];
+        uint t = raw < 0 ? 0u : uint(raw);
+        if (t >= pc.vocab) t = 0u;
+        float s = state[i * pc.dim + a];
+        gs += s * state[i * pc.dim + b];
+        cs += emb[t * pc.dim + b] * s;
+    }
+    gmat[q] += gs;
+    // Store C as (target dim, state dim) so M = C * G^-1 directly.
+    cmat[b * pc.dim + a] += cs;
+}

@@ -1,0 +1,40 @@
+#version 450
+
+// Correlate every distinct prompt phrase row with the mean supervised target
+// prototype for the record. This is Hebbian co-occurrence at document scale:
+// no gradient, no error vector, no target-minus-prediction term.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TouchedBuf { uint touched[]; };
+layout(set = 0, binding = 1) buffer CounterBuf { uint counter[]; };
+layout(set = 0, binding = 2) buffer AnswerBuf { float answer[]; };
+layout(set = 0, binding = 3) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 4) buffer RowCountBuf { uint row_counts[]; };
+layout(set = 0, binding = 5) buffer RowTargetBuf { uint row_target[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint eta_bits;
+    uint decay_bits;
+    uint target_token;
+} pc;
+
+const float FIXED_SCALE = 1048576.0f;
+
+void main() {
+    uint e = gl_GlobalInvocationID.x;
+    if (e >= counter[0]) return;
+    uint slot = touched[e];
+    uint base = slot * pc.dim;
+    float eta = uintBitsToFloat(pc.eta_bits);
+    float decay = uintBitsToFloat(pc.decay_bits);
+    for (uint d = 0; d < pc.dim; ++d) {
+        uint idx = base + d;
+        float old = float(mem_bits[idx]) / FIXED_SCALE;
+        float desired = old * decay + eta * answer[d];
+        mem_bits[idx] = int(desired * FIXED_SCALE);
+    }
+    atomicAdd(row_counts[slot], 1u);
+    row_target[slot] = pc.target_token;
+}

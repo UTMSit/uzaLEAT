@@ -1,0 +1,40 @@
+// q4_qmatmul_tiled: Y[t*N+n] = sum_k X[t*K+k] * dequant(W[n,k]).
+// 16x16 workgroup tile (rows x tokens); packed weights dequantized once per
+// 16x16 B-tile into shared memory and reused for 16 tokens.
+#version 450
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { uint w[]; };
+layout(set = 0, binding = 2) readonly buffer S { vec2 s[]; };
+layout(set = 0, binding = 3) writeonly buffer Out { float y[]; };
+layout(push_constant) uniform Params { uint N; uint K; uint T; uint groups; uint bits; } pc;
+shared float As[16][17];
+shared float Bs[17][16];
+float deq(uint row, uint k) {
+    uint per = 32u / pc.bits;
+    uint word = w[row * (pc.K / per) + k / per];
+    uint q = (word >> ((k % per) * pc.bits)) & ((1u << pc.bits) - 1u);
+    vec2 ms = s[row * pc.groups + k / 64u];
+    return ms.x + ms.y * float(q);
+}
+void main() {
+    uint tx = gl_LocalInvocationID.x; // row in tile
+    uint ty = gl_LocalInvocationID.y; // token in tile
+    uint n0 = gl_WorkGroupID.x * 16u;
+    uint t0 = gl_WorkGroupID.y * 16u;
+    uint row = n0 + tx;
+    uint tok = t0 + ty;
+    float acc = 0.0;
+    for (uint k0 = 0; k0 < pc.K; k0 += 16u) {
+        // Bs[ky][tx]: element (row, k=k0+ty)
+        uint kk1 = k0 + ty;
+        Bs[ty][tx] = (row < pc.N && kk1 < pc.K) ? deq(row, kk1) : 0.0;
+        // As[ty][tx]: element (token, k=k0+tx)  -> As[token][k]
+        uint kk2 = k0 + tx;
+        As[ty][tx] = (tok < pc.T && kk2 < pc.K) ? x[tok * pc.K + kk2] : 0.0;
+        barrier();
+        for (uint kk = 0; kk < 16u; kk++) acc += As[ty][kk] * Bs[kk][tx];
+        barrier();
+    }
+    if (row < pc.N && tok < pc.T) y[tok * pc.N + row] = acc;
+}

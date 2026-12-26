@@ -1,0 +1,201 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float vhat[]; };
+layout(set = 0, binding = 3) buffer SemBuf { uint sem[]; };
+layout(set = 0, binding = 4) buffer RowCountBuf { uint row_counts[]; };
+layout(set = 0, binding = 5) buffer OutGlobalBuf { float vhat_global[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint prompt_len;
+    uint window;
+    uint hashes;
+    uint key_dim;
+    uint dim;
+    uint vocab;
+    uint route;
+    uint semantic;
+    uint global_phrase;
+    uint global_weight_bits;
+    uint row_idf;
+    uint row_idf_scale_bits;
+    uint readout_mode;
+    uint global_samples;
+    uint order;
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+const float PHRASE_WEIGHT = 0.5;
+
+const uint SEM_K = 8u;
+
+uint context_slot(uint ctid, uint prev1, uint prev2, uint off, uint h) {
+    uint p1 = prev1 < pc.vocab ? prev1 : 0u;
+    uint p2 = prev2 < pc.vocab ? prev2 : 0u;
+    uint x;
+    if (pc.semantic == 0u) {
+        if (h == 0u) {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            x = ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu
+              + p2 * 0xC2B2AE35u + h * 0x27D4EB2Fu;
+        }
+    } else {
+        if (h == 0u) {
+            uint s = sem[ctid * SEM_K + (off % SEM_K)];
+            x = s + p1 * 0x85EBCA6Bu + off * 0xC2B2AE35u + 0x27D4EB2Fu;
+        } else {
+            uint s0 = sem[ctid * SEM_K + 2u];
+            uint s1 = sem[p1 * SEM_K + 3u];
+            uint s2 = sem[p2 * SEM_K + 4u];
+            x = s0 ^ (s1 * 0x85EBCA6Bu) ^ (s2 * 0xC2B2AE35u)
+              ^ (h * 0x27D4EB2Fu);
+        }
+    }
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x % pc.key_dim;
+}
+
+// Content hash over the last pc.order tokens. order=0 disables it and the
+// h=1 channel keeps the 3-token key, so old checkpoints stay valid.
+uint long_mix(uint p) {
+    uint x = 0x27D4EB2Fu;
+    uint off = 0u;
+    for (uint k = 0u; k < pc.order; ++k) {
+        int raw = (p >= off) ? inp[p - off] : 0;
+        uint t = raw < 0 ? 0u : uint(raw);
+        x = x * 0x9E3779B9u + t + 0x85EBCA6Bu;
+        off = off == 0u ? 1u : off * 2u;
+    }
+    return x;
+}
+
+float hash_weight(uint h) {
+    return h == 0u ? 1.0 : PHRASE_WEIGHT;
+}
+
+uint global_offset(uint gi) {
+    // Dense tail covers the question and all options, then sparse samples
+    // reach the 250k context floor.
+    if (gi < 128u) return gi;
+    if (gi < 160u) return 128u + 4u * (gi - 128u);
+    if (gi < 176u) return 512u << (gi - 160u);
+    return 32768u + 32768u * (gi - 176u);
+}
+
+float idf_weight(uint slot) {
+    float c = 1.0f + float(row_counts[slot]) / uintBitsToFloat(pc.row_idf_scale_bits);
+    if (pc.row_idf == 1u) return inversesqrt(c);
+    if (pc.row_idf == 2u) return 1.0f / c;
+    if (pc.row_idf == 3u) return 1.0f / (c * c);
+    if (pc.row_idf == 4u) return 1.0f / (c * c * c);
+    return 1.0f;
+}
+
+// Every context position is queried with every hash channel. The write path
+// stores both hashes at every target position; gating phrase hashes for
+// generated tokens made readout use a different key from training and broke
+// generation transfer. prompt_len is kept only to preserve push layout.
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+
+    uint n = pc.ctx_len;
+    uint span = min(n, pc.window);
+    if (span == 0u) span = 1u;
+    uint channels = pc.hashes;
+    uint limit = min(pc.route, span * channels);
+
+    float norm2 = 0.0;
+    uint used_norm = 0;
+    for (uint off = 0; off < span && used_norm < limit; ++off) {
+        uint p = n - 1u - off;
+        int raw = inp[p];
+        uint ctid = raw < 0 ? 0u : uint(raw);
+        if (ctid >= pc.vocab) continue;
+        float w = exp(-float(off) / float(pc.window));
+        for (uint h = 0; h < channels && used_norm < limit; ++h) {
+            float hw = hash_weight(h) * w;
+            norm2 += hw * hw;
+            ++used_norm;
+        }
+    }
+    float inv_norm = inversesqrt(max(norm2, 1e-12));
+
+    uint used = 0;
+    float sum = 0.0;
+    uint best_slot = 0u;
+    float best_choose = -1.0f;
+    float idf_scale = uintBitsToFloat(pc.row_idf_scale_bits);
+    for (uint off = 0; off < span && used < limit; ++off) {
+        uint p = n - 1u - off;
+        int raw = inp[p];
+        uint ctid = raw < 0 ? 0u : uint(raw);
+        if (ctid >= pc.vocab) continue;
+        uint prev1 = p > 0u && inp[p - 1u] >= 0 ? uint(inp[p - 1u]) : 0u;
+        uint prev2 = p > 1u && inp[p - 2u] >= 0 ? uint(inp[p - 2u]) : 0u;
+        if (pc.order > 0u) prev2 = long_mix(p);
+
+        float w = exp(-float(off) / float(pc.window));
+        for (uint h = 0; h < channels && used < limit; ++h) {
+            uint slot = context_slot(ctid, prev1, prev2, off, h);
+            float hw = hash_weight(h) * w * inv_norm;
+            float specificity = 1.0f / (1.0f + float(row_counts[slot]) / idf_scale);
+            float choose = specificity * hash_weight(h) * w;
+            if (choose > best_choose) {
+                best_choose = choose;
+                best_slot = slot;
+            }
+            if (pc.row_idf != 0u)
+                hw *= idf_weight(slot);
+            sum += hw * (float(mem_bits[slot * pc.dim + d]) / FIXED_SCALE);
+            ++used;
+        }
+    }
+    if (pc.readout_mode == 1u) {
+        vhat[d] = float(mem_bits[best_slot * pc.dim + d]) / FIXED_SCALE;
+        return;
+    }
+
+    // Whole-prompt phrase channel is kept separate from the local channel so
+    // long-range associations do not dilute short-range next-token evidence.
+    // Hash 1 is written without an offset term, so these rows are valid at any
+    // position. The two channels are combined later at the logit level.
+    float gsum = 0.0f;
+    if (pc.global_phrase != 0u && n > 1u) {
+        uint gs = min(pc.global_samples, 184u);
+        uint gcount = 0u;
+        for (uint gi = 0u; gi < gs; ++gi) {
+            // Dense near the end, then geometric into the prompt body.
+            uint off = global_offset(gi);
+            if (off >= n) break;
+            uint pos = n - 1u - off;
+            int raw = inp[pos];
+            if (raw < 0) continue;
+            uint ctid = uint(raw);
+            if (ctid >= pc.vocab) continue;
+            uint p1 = pos > 0u && inp[pos - 1u] >= 0 ? uint(inp[pos - 1u]) : 0u;
+            uint p2 = pos > 1u && inp[pos - 2u] >= 0 ? uint(inp[pos - 2u]) : 0u;
+            uint slot = context_slot(ctid, p1, p2, 0u, 1u);
+            float gw = 1.0f;
+            if (pc.row_idf != 0u)
+                gw = idf_weight(slot);
+            gsum += gw * (float(mem_bits[slot * pc.dim + d]) / FIXED_SCALE);
+            ++gcount;
+        }
+        if (gcount > 0u) gsum /= sqrt(float(gcount));
+    }
+
+    vhat[d] = sum;
+    vhat_global[d] = gsum;
+}

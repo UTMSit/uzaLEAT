@@ -1,0 +1,89 @@
+#version 450
+
+// Posterior score from exact Hebbian co-occurrence counts. For context c and
+// token t this uses log P(t|c) relative to the uniform baseline, computed
+// only from observed co-occurrence counts and their context marginal. No
+// gradients, optimizers, error vectors, or target-minus-prediction deltas.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer LogitBuf { float logits[]; };
+layout(set = 0, binding = 1) buffer K1B { uint k1b[]; };
+layout(set = 0, binding = 2) buffer K2B { uint k2b[]; };
+layout(set = 0, binding = 3) buffer CB { uint cb[]; };
+layout(set = 0, binding = 4) buffer TB { uint tb[]; };
+layout(set = 0, binding = 5) buffer K1T { uint k1t[]; };
+layout(set = 0, binding = 6) buffer K2T { uint k2t[]; };
+layout(set = 0, binding = 7) buffer CT { uint ct[]; };
+layout(set = 0, binding = 8) buffer TT { uint tt[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint prev1;
+    uint prev2;
+    uint size_b;
+    uint size_t;
+    uint w2_bits;
+    uint w3_bits;
+    uint alpha_bits;
+    uint scale_bits;
+} pc;
+
+const uint EMPTY = 0xFFFFFFFFu;
+
+uint mix64(uint x) {
+    uint z = x;
+    z ^= z >> 16;
+    z *= 0x7FEB352Du;
+    z ^= z >> 15;
+    z *= 0x846CA68Bu;
+    z ^= z >> 16;
+    return z;
+}
+
+uvec2 lookup_b(uint ctx, uint tid) {
+    uint slot = mix64(ctx * 0x9E3779B9u + tid * 0x85EBCA6Bu) & (pc.size_b - 1u);
+    for (uint p = 0u; p < 16u; ++p) {
+        if (k1b[slot] == ctx && k2b[slot] == tid)
+            return uvec2(cb[slot], tb[slot]);
+        if (k1b[slot] == EMPTY) break;
+        slot = (slot + 1u) & (pc.size_b - 1u);
+    }
+    return uvec2(0u, 0u);
+}
+
+uvec2 lookup_t(uint ctx, uint tid) {
+    uint slot = mix64(ctx * 0x9E3779B9u + tid * 0x85EBCA6Bu) & (pc.size_t - 1u);
+    for (uint p = 0u; p < 16u; ++p) {
+        if (k1t[slot] == ctx && k2t[slot] == tid)
+            return uvec2(ct[slot], tt[slot]);
+        if (k1t[slot] == EMPTY) break;
+        slot = (slot + 1u) & (pc.size_t - 1u);
+    }
+    return uvec2(0u, 0u);
+}
+
+float log_relative(uvec2 hit, float alpha) {
+    float c = float(hit.x);
+    float total = float(hit.y);
+    float v = float(pc.vocab);
+    if (c == 0.0f && total == 0.0f) return 0.0f;
+    return log((c + alpha) * v / (total + alpha * v));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.vocab) return;
+
+    uint ctx2 = pc.prev1;
+    uint ctx3 = pc.prev2 * pc.vocab + pc.prev1;
+    float a = uintBitsToFloat(pc.alpha_bits);
+    float w2 = uintBitsToFloat(pc.w2_bits);
+    float w3 = uintBitsToFloat(pc.w3_bits);
+    float scale = uintBitsToFloat(pc.scale_bits);
+
+    float s = 0.0f;
+    if (w2 > 0.0f) s += w2 * log_relative(lookup_b(ctx2, i), a);
+    if (w3 > 0.0f) s += w3 * log_relative(lookup_t(ctx3, i), a);
+    logits[i] += s * scale;
+}

@@ -1,0 +1,32 @@
+#version 450
+
+// Sum the supervised target prototypes for one record. This is a Hebbian
+// correlation target, not a loss gradient or an error vector.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TgtBuf { int tgt[]; };
+layout(set = 0, binding = 1) buffer MaskBuf { int mask[]; };
+layout(set = 0, binding = 2) buffer ProtoBuf { float proto[]; };
+layout(set = 0, binding = 3) buffer OutBuf { float answer[]; };
+
+layout(push_constant) uniform Params {
+    uint seq_len;
+    uint start;
+    uint dim;
+    uint vocab;
+    uint target_count;
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    float sum = 0.0;
+    for (uint i = pc.start; i < pc.seq_len; ++i) {
+        if (mask[i] == 0) continue;
+        uint tid = uint(tgt[i]);
+        if (tid >= pc.vocab) continue;
+        sum += proto[tid * pc.dim + d];
+    }
+    answer[d] = pc.target_count > 0u ? sum / float(pc.target_count) : 0.0f;
+}

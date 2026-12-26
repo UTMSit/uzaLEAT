@@ -1,0 +1,31 @@
+#version 450
+
+// Query bag vector: qvec = mean of the prototypes of the query tokens.
+// This is the pattern the content-addressable router recalls from memory.
+// Correlation representation only; no target or error term.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer QueryBuf { int query[]; };
+layout(set = 0, binding = 1) buffer ProtoBuf { float proto[]; };
+layout(set = 0, binding = 2) buffer QvecBuf { float qvec[]; };
+
+layout(push_constant) uniform Params {
+    uint query_len;
+    uint dim;
+    uint vocab;
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    float s = 0.0;
+    float c = 0.0;
+    for (uint qi = 0u; qi < pc.query_len; ++qi) {
+        int t = query[qi];
+        if (t < 0 || uint(t) >= pc.vocab) continue;
+        s += proto[uint(t) * pc.dim + d];
+        c += 1.0;
+    }
+    qvec[d] = s / max(c, 1.0);
+}

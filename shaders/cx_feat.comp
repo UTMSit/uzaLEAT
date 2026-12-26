@@ -1,0 +1,45 @@
+#version 450
+
+// Fixed nonlinear feature expansion of a state matrix (len x dim):
+// phi[i][f] = max(0, sum_k R[f][k] * x[i][k] + b[f]).
+// R and b are deterministic hash-derived constants (no learned parameters),
+// so the same features are available at write time and read time. This is a
+// correlation representation; no target, error vector or gradient is formed.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer XBuf { float x[]; };
+layout(set = 0, binding = 1) buffer PhiBuf { float phi[]; };
+
+layout(push_constant) uniform Params {
+    uint len;
+    uint dim;    // input dimension
+    uint feat;   // feature dimension
+    uint salt;
+} pc;
+
+uint mix32(uint v) {
+    v ^= v >> 16;
+    v *= 0x7FEB352Du;
+    v ^= v >> 15;
+    v *= 0x846CA68Bu;
+    v ^= v >> 16;
+    return v;
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.len * pc.feat) return;
+    uint i = idx / pc.feat;
+    uint f = idx % pc.feat;
+    float inv = 1.0f / sqrt(float(pc.dim));
+    float sum = 0.0;
+    for (uint k = 0u; k < pc.dim; ++k) {
+        uint z = mix32(f * 0x9E3779B9u + k * 0x85EBCA6Bu + pc.salt);
+        float r = (float(z & 0xFFFFu) / 32768.0f - 1.0f) * inv;
+        sum += r * x[i * pc.dim + k];
+    }
+    uint zb = mix32(f * 0xC2B2AE35u + pc.salt);
+    float b = float(zb & 0xFFFFu) / 65535.0f * 2.0f - 1.0f;
+    phi[idx] = max(0.0f, sum + b);
+}

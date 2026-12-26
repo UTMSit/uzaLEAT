@@ -1,0 +1,139 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer VhatBuf { float vhat[]; };
+layout(set = 0, binding = 1) buffer ProtoBuf { float proto[]; };
+layout(set = 0, binding = 2) buffer PriorBuf { float prior[]; };
+layout(set = 0, binding = 3) buffer LogitBuf { float logits[]; };
+layout(set = 0, binding = 4) buffer GlobalBuf { float vhat_global[]; };
+layout(set = 0, binding = 5) buffer RecentBuf { uint recent[]; };
+layout(set = 0, binding = 6) buffer BankBuf { float vhat_bank[]; };
+layout(set = 0, binding = 7) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 8) buffer GramBuf { uint counts[]; };
+layout(set = 0, binding = 9) buffer QueryBuf { float vhat_query[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint vocab;
+    uint eos;
+    uint global_weight_bits;
+    uint prior_calib_bits;
+    uint recent_len;
+    uint repeat_penalty_bits;
+    uint bank_weight_bits;
+    uint ctx_len;
+    uint ngram_dim;
+    uint ngram_weight_bits;
+    uint main_weight_bits;
+    uint query_weight_bits;
+} pc;
+
+uint mixhash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+float logcount(uint c) {
+    return log(1.0 + min(c, 1000000u));
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    // Keep pc.eos in the push block (layout stability) without masking it.
+    if (i >= pc.vocab || pc.eos == 0xFFFFFFFFu) return;
+
+    float ss = 0.0;
+    for (uint d = 0; d < pc.dim; ++d) {
+        float x = vhat[d];
+        ss += x * x;
+    }
+    float norm = sqrt(ss);
+
+    float dot = 0.0;
+    uint base = i * pc.dim;
+    for (uint d = 0; d < pc.dim; ++d) {
+        dot += proto[base + d] * vhat[d];
+    }
+    float score = dot / max(norm, 1e-6);
+
+    float gss = 0.0;
+    float gdot = 0.0;
+    for (uint d = 0; d < pc.dim; ++d) {
+        float x = vhat_global[d];
+        gss += x * x;
+        gdot += proto[base + d] * x;
+    }
+    float gw = uintBitsToFloat(pc.global_weight_bits);
+    if (gw > 0.0 && gss > 1e-12)
+        score += gw * gdot / sqrt(gss);
+
+    float bss = 0.0;
+    float bdot = 0.0;
+    for (uint d = 0; d < pc.dim; ++d) {
+        float x = vhat_bank[d];
+        bss += x * x;
+        bdot += proto[base + d] * x;
+    }
+    float bw = uintBitsToFloat(pc.bank_weight_bits);
+    if (bw > 0.0 && bss > 1e-12)
+        score += bw * bdot / sqrt(bss);
+
+    // Input-conditioned Hebbian readout. vhat_query is the normalized sum of
+    // next-token associations stored at context positions that match the
+    // user's query tokens. It carries no target or error information.
+    float qss = 0.0;
+    float qdot = 0.0;
+    for (uint d = 0; d < pc.dim; ++d) {
+        float x = vhat_query[d];
+        qss += x * x;
+        qdot += proto[base + d] * x;
+    }
+    float qw = uintBitsToFloat(pc.query_weight_bits);
+    if (qw > 0.0 && qss > 1e-12)
+        score += qw * qdot / sqrt(qss);
+
+    float nw = uintBitsToFloat(pc.ngram_weight_bits);
+    if (nw > 0.0 && pc.ngram_dim >= 2u) {
+        uint n = pc.ctx_len;
+        uint prev1 = n > 0u && inp[n - 1u] >= 0 ? uint(inp[n - 1u]) : 0u;
+        uint prev2 = n > 1u && inp[n - 2u] >= 0 ? uint(inp[n - 2u]) : 0u;
+        if (prev1 >= pc.vocab) prev1 = 0u;
+        if (prev2 >= pc.vocab) prev2 = 0u;
+        uint halfk = max(1u, pc.ngram_dim / 2u);
+        uint s0 = mixhash(prev1 * 0x9E3779B9u + i * 0x85EBCA6Bu) % halfk;
+        uint ctx = mixhash(prev2 * 0x9E3779B9u + prev1 * 0x85EBCA6Bu) % halfk;
+        uint s1 = halfk + mixhash(ctx * 0xC2B2AE35u + i * 0x27D4EB2Fu) % halfk;
+        float mb = float(counts[2u * halfk + mixhash(prev1) % halfk]);
+        float mt = float(counts[3u * halfk + ctx]);
+        float denom_b = log(1.0 + mb * 0.25f);
+        float denom_t = log(1.0 + mt * 0.25f);
+        score += nw * (0.6f * (logcount(counts[s0]) - denom_b)
+                       + 0.4f * (logcount(counts[s1]) - denom_t));
+    }
+
+    // Corpus-frequency calibration. The Hebbian store writes frequent tokens
+    // more often; this subtracts that exposure bias without any error signal.
+    float calib = uintBitsToFloat(pc.prior_calib_bits);
+    if (calib != 0.0)
+        score += calib * log(max(prior[i], 1e-6));
+
+    float mw = uintBitsToFloat(pc.main_weight_bits);
+    logits[i] = score * mw;
+
+    // Inference-only repetition penalty, applied after the mixture weight so
+    // it stays active when the flat mixture is muted (sparse-primary readout).
+    // It breaks degenerate Hebbian loops without changing the learned
+    // association or using any error signal.
+    float penalty = uintBitsToFloat(pc.repeat_penalty_bits);
+    if (penalty > 0.0) {
+        uint n = min(pc.recent_len, 64u);
+        for (uint j = 0u; j < n; ++j) {
+            if (recent[j] == i) logits[i] -= penalty;
+        }
+    }
+}

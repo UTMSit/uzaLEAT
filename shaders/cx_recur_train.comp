@@ -1,0 +1,39 @@
+#version 450
+
+// Recurrent next-token training states (default off, WANDER_RECUR=1).
+// Single-threaded leaky recurrence over the chunk. At each position t the
+// state written is s BEFORE consuming emb[inp[t]]:
+//   state[t] = s_t ;  s_{t+1} = decay * s_t + emb[inp[t]]
+// so accumulation pairs "everything seen so far" with the next token -
+// the same causal contract the persistent inference state uses.
+// Unnormalised (magnitude saturates ~1/(1-decay)); correlation only.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 2) buffer StateBuf { float state[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint dim;
+    uint decay_bits;
+} pc;
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) return;
+    float decay = uintBitsToFloat(pc.decay_bits);
+    uint dmax = min(pc.dim, 256u);
+    float s[256];
+    for (uint d = 0u; d < 256u; ++d) s[d] = 0.0;
+    for (uint t = 0u; t < pc.n; ++t) {
+        uint base = t * pc.dim;
+        for (uint d = 0u; d < pc.dim; ++d)
+            state[base + d] = (d < dmax ? s[d] : 0.0);
+        int r1 = inp[t];
+        uint t1 = r1 < 0 ? 0u : uint(r1);
+        uint b1 = t1 * pc.dim;
+        for (uint d = 0u; d < dmax; ++d)
+            s[d] = decay * s[d] + emb[b1 + d];
+    }
+}

@@ -1,0 +1,42 @@
+#version 450
+
+// Correlation moment C = sum_t onehot(tgt_t) z_t^T on supervised target
+// positions. Workgroup v accumulates the feature sums for target token v from
+// the pre-grouped position list (offs[v]..offs[v+1]). Correlation only; no
+// gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer FeatBuf { float feats[]; };
+layout(set = 0, binding = 1) buffer OffBuf { uint offs[]; };
+layout(set = 0, binding = 2) buffer IdxBuf { uint idxs[]; };
+layout(set = 0, binding = 3) buffer CBuf { float cmat[]; };
+
+layout(push_constant) uniform Params {
+    uint F;
+    uint vocab;
+} pc;
+
+void main() {
+    uint v = gl_WorkGroupID.x;
+    if (v >= pc.vocab) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint p0 = offs[v];
+    uint p1 = offs[v + 1u];
+    if (p1 <= p0) return;
+    float acc[24];
+    for (uint a = 0u; a < 24u; ++a) acc[a] = 0.0f;
+    for (uint p = p0; p < p1; ++p) {
+        uint t = idxs[p];
+        uint base = t * pc.F;
+        for (uint a = 0u; a < 24u; ++a) {
+            uint f = tid + a * 256u;
+            if (f < pc.F) acc[a] += feats[base + f];
+        }
+    }
+    uint cb = v * pc.F;
+    for (uint a = 0u; a < 24u; ++a) {
+        uint f = tid + a * 256u;
+        if (f < pc.F) cmat[cb + f] += acc[a];
+    }
+}

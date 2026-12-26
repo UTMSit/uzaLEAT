@@ -1,0 +1,24 @@
+#version 450
+
+// y = M phi, with M (emb_dim x feat) and phi (feat): groups(emb_dim),
+// each invocation a full length-feat dot product.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer PhiBuf { float phi[]; };
+layout(set = 0, binding = 1) buffer MBuf { float mmat[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint feat;
+    uint edim;
+} pc;
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.edim) return;
+    float sum = 0.0;
+    for (uint f = 0u; f < pc.feat; ++f)
+        sum += mmat[b * pc.feat + f] * phi[f];
+    y[b] = sum;
+}

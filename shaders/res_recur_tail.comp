@@ -1,0 +1,91 @@
+#version 450
+
+// Recompute the reservoir over tok[0..n) from zero and write the states after
+// positions n-2, n-3, n-4, n-5 into ring buffers r1..r4 (delayed-state
+// features for inference). Buffers are zeroed first. Same fixed sparse
+// recurrence as res_recur_train/infer; no gradient or optimizer.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TokBuf { int tok[]; };
+layout(set = 0, binding = 1) buffer R1Buf { float r1[]; };
+layout(set = 0, binding = 2) buffer R2Buf { float r2[]; };
+layout(set = 0, binding = 3) buffer R3Buf { float r3[]; };
+layout(set = 0, binding = 4) buffer R4Buf { float r4[]; };
+layout(set = 0, binding = 5) buffer WResBuf { float wres[]; };
+layout(set = 0, binding = 6) buffer WInBuf { float win[]; };
+layout(set = 0, binding = 7) buffer BiasBuf { float bias[]; };
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint D;
+    uint vocab;
+    uint alpha_bits;
+    uint ts;
+} pc;
+
+shared float sh_s[512];
+
+const int JS = 8;
+const int OFFS[8] = int[8](1, -1, 7, -7, 19, -19, 43, -43);
+
+float emb_val(uint tk, uint e) {
+    uint h = tk * 0x9E3779B1u ^ (e + 1u) * 0x85EBCA77u;
+    h ^= h >> 16; h *= 0x7FEB352Du;
+    h ^= h >> 15; h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    return float(h & 0x00FFFFFFu) * (2.0 / 16777216.0) - 1.0;
+}
+
+float chan_alpha(float base, uint d, uint D, uint ts) {
+    if (ts == 0u) return base;
+    uint g = (d * 4u) / D;
+    float mul = g == 0u ? 2.5 : (g == 1u ? 1.0 : (g == 2u ? 0.25 : 0.05));
+    float a = base * mul;
+    return clamp(a, 0.002, 0.85);
+}
+
+void main() {
+    if (pc.D > 512u) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint D = pc.D;
+    uint n = pc.n;
+    float alpha = uintBitsToFloat(pc.alpha_bits);
+    for (uint d = tid; d < D; d += 256u) {
+        sh_s[d] = 0.0f; r1[d] = 0.0f; r2[d] = 0.0f; r3[d] = 0.0f; r4[d] = 0.0f;
+    }
+    barrier();
+    for (uint t = 0u; t < n; ++t) {
+        int raw = tok[t];
+        uint tk = raw < 0 ? 0u : uint(raw);
+        if (tk >= pc.vocab) tk = 0u;
+        float nv[2];
+        float av[2];
+        uint cnt = 0u;
+        for (uint d = tid; d < D; d += 256u) {
+            float pre = bias[d] + emb_val(tk, d);
+            for (int j = 0; j < JS; ++j) {
+                int nb = int(d) + OFFS[j];
+                nb %= int(D);
+                if (nb < 0) nb += int(D);
+                pre += wres[uint(j) * D + d] * sh_s[uint(nb)];
+            }
+            nv[cnt] = tanh(pre);
+            av[cnt] = chan_alpha(alpha, d, D, pc.ts);
+            ++cnt;
+        }
+        barrier();
+        cnt = 0u;
+        for (uint d = tid; d < D; d += 256u) {
+            float a = av[cnt];
+            sh_s[d] = (1.0f - a) * sh_s[d] + a * nv[cnt];
+            ++cnt;
+        }
+        barrier();
+        if (n >= 2u && t == n - 2u) { for (uint d = tid; d < D; d += 256u) r1[d] = sh_s[d]; }
+        if (n >= 3u && t == n - 3u) { for (uint d = tid; d < D; d += 256u) r2[d] = sh_s[d]; }
+        if (n >= 4u && t == n - 4u) { for (uint d = tid; d < D; d += 256u) r3[d] = sh_s[d]; }
+        if (n >= 5u && t == n - 5u) { for (uint d = tid; d < D; d += 256u) r4[d] = sh_s[d]; }
+        barrier();
+    }
+}

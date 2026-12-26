@@ -1,0 +1,58 @@
+#version 450
+
+// Retrieval overlap for multiple choice.
+// mode 0: save the (position, gate) pairs addressed by the question query.
+// mode 1: overlap = sum over saved i and current j with best[i] == best[j]
+//         of saved_gate[i] * gate[j].
+// Positions are ordinary n-gram matches into the observed passage; no labels
+// are read and no error signal is involved.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BestBuf { uint best[]; };
+layout(set = 0, binding = 1) buffer GateBuf { float gate[]; };
+layout(set = 0, binding = 2) buffer SavedBestBuf { uint sbest[]; };
+layout(set = 0, binding = 3) buffer SavedGateBuf { float sgate[]; };
+layout(set = 0, binding = 4) buffer OutBuf { float outv[]; };
+
+layout(push_constant) uniform Params {
+    uint saved_len;
+    uint cur_len;
+    uint mode;
+} pc;
+
+shared float part[128];
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= 128u) return;
+    part[i] = 0.0;
+    if (pc.mode == 0u) {
+        barrier();
+        if (i < pc.cur_len) {
+            sbest[i] = best[i];
+            sgate[i] = gate[i];
+        }
+        if (i == 0u) outv[0] = 0.0;
+        return;
+    }
+    if (i < pc.saved_len) {
+        uint sb = sbest[i];
+        float acc = 0.0;
+        if (sb != 0xFFFFFFFFu) {
+            for (uint j = 0u; j < pc.cur_len; ++j) {
+                uint bj = best[j];
+                if (bj == 0xFFFFFFFFu) continue;
+                uint d = bj > sb ? bj - sb : sb - bj;
+                if (d <= 8u) acc += sgate[i] * gate[j] / (1.0 + float(d));
+            }
+        }
+        part[i] = acc;
+    }
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1) {
+        if (i < s) part[i] += part[i + s];
+        barrier();
+    }
+    if (i == 0u) outv[0] = part[0];
+}

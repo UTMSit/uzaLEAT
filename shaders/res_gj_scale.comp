@@ -1,0 +1,33 @@
+#version 450
+
+// Normalize pivot row c of A = G/N + lambda*I and of Inv (the augmented
+// identity) by A[c,c]. Closed-form linear algebra only; no gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ABuf { float amat[]; };
+layout(set = 0, binding = 1) buffer InvBuf { float inv[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint c;
+} pc;
+
+shared float s_inv;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint F = pc.dim;
+    uint c = pc.c;
+    if (tid == 0u) {
+        float pv = amat[c * F + c];
+        s_inv = abs(pv) > 1e-20f ? 1.0f / pv : 0.0f;
+    }
+    barrier();
+    float invpv = s_inv;
+    uint base = c * F;
+    for (uint j = tid; j < F; j += 256u) {
+        amat[base + j] *= invpv;
+        inv[base + j] *= invpv;
+    }
+}

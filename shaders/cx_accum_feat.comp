@@ -1,0 +1,46 @@
+#version 450
+
+// Correlation moments in feature space, one dispatch for both:
+//   G = sum_i phi_i phi_i^T            (feat x feat)
+//   C = sum_i e(tgt_i) phi_i^T         (emb_dim x feat, row-major)
+// Both are sufficient statistics for a closed-form solve M = C G^-1.
+// No target-prediction difference, gradient or error vector is formed.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer PhiBuf { float phi[]; };
+layout(set = 0, binding = 1) buffer TgtBuf { int tgt[]; };
+layout(set = 0, binding = 2) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 3) buffer GBuf { float gmat[]; };
+layout(set = 0, binding = 4) buffer CBuf { float cmat[]; };
+
+layout(push_constant) uniform Params {
+    uint len;
+    uint feat;
+    uint edim;
+    uint vocab;
+} pc;
+
+void main() {
+    uint q = gl_GlobalInvocationID.x;
+    if (q < pc.feat * pc.feat) {
+        uint a = q / pc.feat;
+        uint b = q % pc.feat;
+        float gs = 0.0;
+        for (uint i = 0u; i < pc.len; ++i)
+            gs += phi[i * pc.feat + a] * phi[i * pc.feat + b];
+        gmat[q] += gs;
+    }
+    if (q < pc.edim * pc.feat) {
+        uint b = q / pc.feat;   // target embedding coordinate
+        uint f = q % pc.feat;   // feature coordinate
+        float cs = 0.0;
+        for (uint i = 0u; i < pc.len; ++i) {
+            int raw = tgt[i];
+            uint t = raw < 0 ? 0u : uint(raw);
+            if (t >= pc.vocab) t = 0u;
+            cs += emb[t * pc.edim + b] * phi[i * pc.feat + f];
+        }
+        cmat[b * pc.feat + f] += cs;
+    }
+}

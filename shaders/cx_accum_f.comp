@@ -1,0 +1,31 @@
+#version 450
+
+// Accumulate the context state for each token that actually occurs. The
+// token embedding is later the normalized average of its observed contexts.
+// This is a co-occurrence moment, not a gradient or a target delta.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer StateBuf { float state[]; };
+layout(set = 0, binding = 2) buffer FBuf { int fmat[]; };
+layout(set = 0, binding = 3) buffer CountBuf { uint counts[]; };
+
+layout(push_constant) uniform Params {
+    uint len;
+    uint dim;
+    uint vocab;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.len * pc.dim) return;
+    uint i = idx / pc.dim;
+    uint d = idx % pc.dim;
+    int raw = inp[i];
+    uint t = raw < 0 ? 0u : uint(raw);
+    if (t >= pc.vocab) return;
+    // Fixed-point accumulation avoids depending on float-atomic extensions.
+    atomicAdd(fmat[t * pc.dim + d], int(state[idx] * 1024.0));
+    if (d == 0u) atomicAdd(counts[t], 1u);
+}

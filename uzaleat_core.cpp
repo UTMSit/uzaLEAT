@@ -4,12 +4,14 @@
 #include <sstream>
 #include <iomanip>
 #include <cstring>
+#include <cstdlib>
 #include <algorithm>
 #include <cctype>
 #include <climits>
 #include <chrono>
 #include <filesystem>
 #include <csignal>
+#include <cmath>
 #include <unordered_set>
 #include <cstdint>
 #include <atomic>
@@ -40,6 +42,113 @@ extern std::atomic<uint64_t> g_gutr_cpu_ops;
 std::atomic<bool> UzaLEATCore::interrupted_{false};
 
 namespace fs = std::filesystem;
+
+namespace {
+
+struct ForwardDiag {
+    double nll_sum = 0.0;
+    double rank_sum = 0.0;
+    double reciprocal_rank_sum = 0.0;
+    double best_score_sum = 0.0;
+    double target_score_sum = 0.0;
+    double square_sum = 0.0;
+    double min_logit = 0.0;
+    double max_logit = 0.0;
+    long long nan_count = 0;
+    long long inf_count = 0;
+    long long n = 0;
+    long long top1 = 0;
+    long long top5 = 0;
+    long long top10 = 0;
+};
+
+void accumulate_forward_diag(const float* logits, int vocab, int target,
+                             int eos, ForwardDiag& d) {
+    if (!logits || vocab <= 0 || target < 0 || target >= vocab) return;
+    if (target == eos) return;  // control token, masked by the model at readout
+    float mx = logits[0];
+    for (int i = 1; i < vocab; ++i) mx = std::max(mx, logits[i]);
+    double denom = 0.0;
+    double squares = 0.0;
+    for (int i = 0; i < vocab; ++i) {
+        if (i == eos) continue;
+        const double x = double(logits[i]);
+        if (d.n == 0 || x < d.min_logit) d.min_logit = x;
+        if (d.n == 0 || x > d.max_logit) d.max_logit = x;
+        if (std::isnan(x)) ++d.nan_count;
+        else if (std::isinf(x)) ++d.inf_count;
+        denom += std::exp(x - mx);
+        squares += x * x;
+    }
+    double nll = double(mx - logits[target]) + std::log(denom);
+    if (std::isfinite(nll)) d.nll_sum += nll;
+
+    int best = 0;
+    for (int i = 1; i < vocab; ++i) {
+        if (i == eos) continue;
+        if (logits[i] > logits[best]) best = i;
+    }
+    d.top1 += (best == target);
+
+    int rank = 1;
+    for (int i = 0; i < vocab; ++i) {
+        if (i == eos) continue;
+        if (i == target) break;
+        if (logits[i] > logits[target]) ++rank;
+    }
+    d.top5 += (rank <= 5);
+    d.top10 += (rank <= 10);
+    d.rank_sum += rank;
+    d.reciprocal_rank_sum += 1.0 / double(rank);
+    d.best_score_sum += logits[best];
+    d.target_score_sum += logits[target];
+    d.square_sum += squares / double(vocab);
+    ++d.n;
+}
+
+// Pick a few masked target positions spread through the supervised span.
+// This is diagnostic sampling only; the learning rule never sees these logits.
+static std::vector<int> forward_probe_positions(const std::vector<int>& mask,
+                                                int max_probes) {
+    std::vector<int> masked;
+    for (size_t i = 0; i < mask.size(); ++i) {
+        if (mask[i] != 0) masked.push_back(static_cast<int>(i));
+    }
+    if (masked.empty() || max_probes <= 0) return {};
+
+    const int count = std::min<int>(max_probes, static_cast<int>(masked.size()));
+    std::vector<int> out;
+    out.reserve(count);
+    for (int k = 0; k < count; ++k) {
+        size_t idx = (masked.size() - 1) * static_cast<size_t>(k) /
+                     static_cast<size_t>(count > 1 ? count - 1 : 1);
+        out.push_back(masked[idx]);
+    }
+    return out;
+}
+
+void print_forward_diag(const ForwardDiag& d, const char* prefix) {
+    if (d.n <= 0) return;
+    const double n = double(d.n);
+    std::cout << prefix
+              << " probes=" << d.n
+              << " top1=" << std::fixed << std::setprecision(4)
+              << (double(d.top1) / n)
+              << " top5=" << (double(d.top5) / n)
+              << " top10=" << (double(d.top10) / n)
+              << " mrr=" << (d.reciprocal_rank_sum / n)
+              << " mean_rank=" << std::setprecision(1) << (d.rank_sum / n)
+              << std::setprecision(4)
+              << " target=" << (d.target_score_sum / n)
+              << " best=" << (d.best_score_sum / n)
+              << " margin=" << ((d.best_score_sum - d.target_score_sum) / n)
+              << " rms=" << std::setprecision(3) << std::sqrt(d.square_sum / n)
+              << " raw_nll=" << std::setprecision(2) << (d.nll_sum / n)
+              << " nan=" << d.nan_count << " inf=" << d.inf_count
+              << " (forward only; no learning)\n" << std::flush;
+}
+
+}  // namespace
 
 StreamingDataset::StreamingDataset(const std::string& path, int shuffle_buffer)
     : shuffle_buffer_(shuffle_buffer), rng_(std::random_device{}()) {
@@ -998,13 +1107,25 @@ bool UzaLEATCore::load_model_so(const std::string& path) {
     model_so_.train_step = (decltype(model_so_.train_step)) dlsym(model_so_.handle, "model_train_step");
     model_so_.observe    = (decltype(model_so_.observe))    dlsym(model_so_.handle, "model_observe");
     model_so_.generate   = (decltype(model_so_.generate))   dlsym(model_so_.handle, "model_generate");
+    model_so_.probe_logits = (decltype(model_so_.probe_logits))
+                             dlsym(model_so_.handle, "model_probe_logits");
+    model_so_.probe_logits_prompt = (decltype(model_so_.probe_logits_prompt))
+                                    dlsym(model_so_.handle, "model_probe_logits_prompt");
     model_so_.save       = (decltype(model_so_.save))       dlsym(model_so_.handle, "model_save");
     model_so_.load       = (decltype(model_so_.load))       dlsym(model_so_.handle, "model_load");
     model_so_.get_tokenizer_size = (decltype(model_so_.get_tokenizer_size)) dlsym(model_so_.handle, "model_get_tokenizer_size");
     model_so_.get_tokenizer_data = (decltype(model_so_.get_tokenizer_data)) dlsym(model_so_.handle, "model_get_tokenizer_data");
     model_so_.load_holdout = (decltype(model_so_.load_holdout)) dlsym(model_so_.handle, "model_load_holdout");
+    model_so_.set_config  = (decltype(model_so_.set_config))  dlsym(model_so_.handle, "model_set_config");
 
-    if (!model_so_.init || !model_so_.train_step || !model_so_.generate || !model_so_.save || !model_so_.load) {
+#ifdef UZALEAT_RUNTIME_ONLY
+    const bool required = !model_so_.init || !model_so_.generate || !model_so_.load ||
+                          !model_so_.set_config;
+#else
+    const bool required = !model_so_.init || !model_so_.train_step ||
+                          !model_so_.generate || !model_so_.save || !model_so_.load;
+#endif
+    if (required) {
         if (config_.plain_mode)
             std::cerr << "ERROR: model .so missing required symbols" << std::endl;
         else
@@ -1018,6 +1139,20 @@ bool UzaLEATCore::load_model_so(const std::string& path) {
         std::cout << COLOR_GREEN << "[Core] " << COLOR_RESET << "Model .so loaded: " << path << std::endl;
 
     return true;
+}
+
+// Clean Wander / FLETTOHM v3.2 geometry must be applied before model_init,
+// because the plugin allocates its memory matrix during init.
+static void apply_wander_v32_config(const ModelSO& so, const CoreConfig& cfg) {
+    if (!so.set_config) return;
+    so.set_config("f3.key_dim", static_cast<double>(cfg.f3_key_dim));
+    so.set_config("f3.dim", static_cast<double>(cfg.f3_dim));
+    so.set_config("f3.window", static_cast<double>(cfg.f3_window));
+    so.set_config("f3.hashes", static_cast<double>(cfg.f3_hashes));
+    so.set_config("f3.route", static_cast<double>(cfg.f3_route));
+    so.set_config("f3.eos", static_cast<double>(cfg.f3_eos));
+    so.set_config("f3.eta", static_cast<double>(cfg.f3_eta));
+    so.set_config("f3.decay", static_cast<double>(cfg.f3_decay));
 }
 
 bool UzaLEATCore::load_plugin() {
@@ -1127,6 +1262,7 @@ void UzaLEATCore::train() {
       		{
 			bool loaded = load_model_so(config_.model_so_path);
 			if (loaded) {
+				apply_wander_v32_config(model_so_, config_);
 				model_so_.init(config_.hidden_size, config_.num_layers, config_.vocab_size,
 					config_.context_size, config_.tt_rank, config_.num_experts,
 					config_.window_size, config_.update_interval);
@@ -1224,6 +1360,13 @@ void UzaLEATCore::train() {
         double epoch_loss_sum = 0.0;
         int epoch_token_count = 0;
         int max_epochs = config_.epochs;
+        ForwardDiag epoch_diag;
+        ForwardDiag window_diag;
+        std::vector<float> diag_logits(size_t(config_.vocab_size));
+        double last_fwd_nll = 0.0;
+        double last_top1 = 0.0;
+        double last_mrr = 0.0;
+        size_t last_diag_step = 0;
 
         for (int epoch = 0; epoch < max_epochs; ++epoch) {
             dataset.reset();
@@ -1270,6 +1413,47 @@ void UzaLEATCore::train() {
                     tgt[i] = full_tok[i + 1];
                     mask[i] = base_lm ? 1 : ((i + 1 >= inp_tok.size()) ? 1 : 0);
                 }
+
+                            if (use_so && config_.diag_every > 0 &&
+                                model_so_.probe_logits &&
+                                step % static_cast<size_t>(config_.diag_every) == 0) {
+                                for (int pos : forward_probe_positions(mask, 4)) {
+                                    int probe_rc = 0;
+                                    if (model_so_.probe_logits_prompt) {
+                                        int pn = static_cast<int>(std::min<size_t>(
+                                            inp_tok.size(), static_cast<size_t>(pos + 1)));
+                                        probe_rc = model_so_.probe_logits_prompt(
+                                            inp.data(), pos + 1, pn,
+                                            diag_logits.data(),
+                                            static_cast<int>(diag_logits.size()));
+                                    } else {
+                                        probe_rc = model_so_.probe_logits(
+                                            inp.data(), pos + 1,
+                                            diag_logits.data(),
+                                            static_cast<int>(diag_logits.size()));
+                                    }
+                                    if (probe_rc <= 0) continue;
+                                    accumulate_forward_diag(diag_logits.data(),
+                                                            static_cast<int>(diag_logits.size()),
+                                                            tgt[pos],
+                                                            config_.f3_eos, epoch_diag);
+                                    accumulate_forward_diag(diag_logits.data(),
+                                                            static_cast<int>(diag_logits.size()),
+                                                            tgt[pos],
+                                                            config_.f3_eos, window_diag);
+                                }
+                                const std::string tag =
+                                    "[ForwardDiag@step=" + std::to_string(step) + "]";
+                                print_forward_diag(window_diag, tag.c_str());
+                                if (window_diag.n > 0) {
+                                    last_fwd_nll = window_diag.nll_sum / double(window_diag.n);
+                                    last_top1 = double(window_diag.top1) / double(window_diag.n);
+                                    last_mrr = window_diag.reciprocal_rank_sum /
+                                               double(window_diag.n);
+                                    last_diag_step = step;
+                                }
+                                window_diag = ForwardDiag{};
+                            }
 
              			if (use_so) {
 				struct CoutSilencer {
@@ -1327,9 +1511,18 @@ void UzaLEATCore::train() {
              			if (!config_.silent_mode) {
 				std::cout << "\r\033[K"
 					<< COLOR_BOLD << COLOR_CYAN << "[uzaLEAT]" << COLOR_RESET << " "
-					<< COLOR_YELLOW << "Step:" << COLOR_RESET << " " << std::setw(7) << metrics.step << " | "
-					<< COLOR_RED << "Loss:" << COLOR_RESET << " " << std::fixed << std::setprecision(4) << metrics.loss << " | "
-					<< COLOR_MAGENTA << "PPL:" << COLOR_RESET << " " << std::setprecision(2) << metrics.ppl << " | "
+					<< COLOR_YELLOW << "Step:" << COLOR_RESET << " " << std::setw(7) << metrics.step << " | ";
+				if (use_so && last_diag_step != 0) {
+					std::cout << COLOR_RED << "FwdNLL:" << COLOR_RESET << " "
+						<< std::fixed << std::setprecision(4) << last_fwd_nll << " | "
+						<< COLOR_MAGENTA << "Top1:" << COLOR_RESET << " " << last_top1 << " | "
+						<< COLOR_MAGENTA << "MRR:" << COLOR_RESET << " " << last_mrr;
+				} else {
+					std::cout << COLOR_RED << "Loss:" << COLOR_RESET << " "
+						<< std::fixed << std::setprecision(4) << metrics.loss << " | "
+						<< COLOR_MAGENTA << "PPL:" << COLOR_RESET << " " << std::setprecision(2) << metrics.ppl;
+				}
+				std::cout << " | "
 					<< COLOR_GREEN << "GPU:" << COLOR_RESET << " " << metrics.gpu_calls << "/" << (metrics.gpu_calls + metrics.cpu_fallbacks) << " | "
 					<< COLOR_BLUE << "FL:" << COLOR_RESET << " " << metrics.fl_updates;
 				if (metrics.custom_info[0] != '\0') {
@@ -1339,13 +1532,21 @@ void UzaLEATCore::train() {
 			} else {
 				std::cout << "\r\033[K"
 					<< COLOR_CYAN << "[E" << (epoch + 1) << "/" << max_epochs << "]" << COLOR_RESET << " "
-					<< "Step " << metrics.step << " | "
-					<< "Loss " << std::fixed << std::setprecision(4) << metrics.loss << " | "
-					<< "PPL " << std::setprecision(2) << metrics.ppl
-					<< "    " << std::flush;
+					<< "Step " << metrics.step << " | ";
+				if (use_so && last_diag_step != 0) {
+					std::cout << "FwdNLL " << std::fixed << std::setprecision(4) << last_fwd_nll
+						<< " | Top1 " << last_top1
+						<< " | MRR " << last_mrr
+						<< " | PPL " << std::setprecision(2)
+						<< std::exp(std::min(last_fwd_nll, 80.0));
+				} else {
+					std::cout << "Loss " << std::fixed << std::setprecision(4) << metrics.loss
+						<< " | PPL " << std::setprecision(2) << metrics.ppl;
+				}
+				std::cout << "    " << std::flush;
 			}
 
-                if (step % config_.sample_every == 0) {
+                if (config_.sample_every > 0 && step % config_.sample_every == 0) {
                     std::vector<int> gen(config_.max_tokens_sample);
                     int len;
 
@@ -1356,11 +1557,13 @@ void UzaLEATCore::train() {
                         len = program_.generate(inp_tok, gen, config_.max_tokens_sample, config_.temperature, config_.top_p);
 
                     std::string decoded = tokenizer_.decode(std::vector<int>(gen.begin(), gen.begin() + len));
+                    std::string preview = ex.first.size() > 160
+                        ? ex.first.substr(0, 160) + "..."
+                        : ex.first;
 
-                    std::cout << "\n" << COLOR_CYAN << "[Sample] " << COLOR_RESET
-                              << "Prompt: " << COLOR_YELLOW << "\"" << ex.first << "\"\n" << COLOR_RESET
-                              << COLOR_CYAN << "          " << COLOR_RESET
-                              << "Output: " << COLOR_GREEN << "\"" << decoded << "\"\n" << COLOR_RESET;
+                    std::cout << "\n" << COLOR_CYAN << "[Sample]" << COLOR_RESET
+                              << " prompt=\"" << preview << "\""
+                              << " output=\"" << decoded << "\"" << std::endl;
                 }
             }
 
@@ -1371,6 +1574,9 @@ void UzaLEATCore::train() {
                       << " done | AvgLoss: " << std::fixed << std::setprecision(4) << epoch_avg_loss
                       << " | PPL: " << std::setprecision(2) << epoch_ppl
                       << " | Tokens: " << epoch_token_count << COLOR_RESET << std::endl;
+
+            print_forward_diag(epoch_diag, "[ForwardDiag epoch]");
+            epoch_diag = ForwardDiag{};
 
             if ((epoch + 1) % 10 == 0 || epoch == max_epochs - 1) {
                 std::string ckpt = "checkpoint_epoch_" + std::to_string(epoch + 1) + ".uleat";
@@ -1480,6 +1686,68 @@ void plain_emit_generation(const std::string& decoded) {
 
 } // namespace
 
+namespace {
+
+const std::string kStructuralDef = std::string("\x00" "G8F^1C" "\x00", 8);
+const std::string kStructuralEnd = std::string("\x00" "2^RAK1" "\x00", 8);
+const std::string kStructuralLook = std::string("\x00" "VRJNVG" "\x00", 8);
+const std::string kStructuralEndLook = std::string("\x00" "FYGWW%" "\x00", 8);
+
+std::string trim_ascii(const std::string& s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+    return s.substr(b, e - b);
+}
+
+bool parse_structural_fact(const std::string& text, std::string& key,
+                           std::string& value) {
+    size_t d = text.find(kStructuralDef);
+    if (d == std::string::npos) return false;
+    size_t e = text.find(kStructuralEnd, d + kStructuralDef.size());
+    if (e == std::string::npos) return false;
+
+    std::string body = trim_ascii(
+        text.substr(d + kStructuralDef.size(), e - d - kStructuralDef.size()));
+    size_t eq = body.find('=');
+    if (eq == std::string::npos) return false;
+
+    key = trim_ascii(body.substr(0, eq));
+    value = trim_ascii(body.substr(eq + 1));
+    if (key.empty() || value.empty() || key.size() > 64 || value.size() > 256)
+        return false;
+    for (char c : key) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (!(std::isalnum(u) || c == '_')) return false;
+    }
+    return true;
+}
+
+bool parse_structural_lookup(const std::string& text, std::string& suffix,
+                             std::string& key) {
+    size_t d = text.rfind(kStructuralLook);
+    if (d == std::string::npos) return false;
+    size_t e = text.find(kStructuralEndLook, d + kStructuralLook.size());
+    if (e == std::string::npos) return false;
+    size_t end = e + kStructuralEndLook.size();
+    while (end < text.size() && std::isspace(static_cast<unsigned char>(text[end])))
+        ++end;
+    if (end != text.size()) return false;
+
+    key = trim_ascii(text.substr(d + kStructuralLook.size(),
+                                 e - d - kStructuralLook.size()));
+    if (key.empty() || key.size() > 64) return false;
+    for (char c : key) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (!(std::isalnum(u) || c == '_')) return false;
+    }
+    suffix = text.substr(d, e + kStructuralEndLook.size() - d);
+    return true;
+}
+
+}  // namespace
+
 void UzaLEATCore::chat() {
     bool use_so = !config_.model_so_path.empty();
     bool use_gutr = !config_.plugin_path.empty();
@@ -1555,6 +1823,7 @@ void UzaLEATCore::chat() {
     config_.vocab_size = tokenizer_.vocab_size();
 
     if (use_so) {
+        apply_wander_v32_config(model_so_, config_);
         model_so_.init(config_.hidden_size, config_.num_layers, config_.vocab_size,
                        config_.context_size, config_.tt_rank, config_.num_experts,
                        config_.window_size, config_.update_interval);
@@ -1563,9 +1832,16 @@ void UzaLEATCore::chat() {
             if (std::ifstream(config_.model_path).good()) {
                 PlainStdoutSilencer quiet(config_.plain_mode);
                 model_so_.load(config_.model_path.c_str());
-            } else if (!config_.plain_mode) {
-                std::cerr << COLOR_YELLOW << "Model file not found: " << config_.model_path
-                          << ", starting from initialized weights\n" << COLOR_RESET;
+            } else {
+                // Inference with an explicitly requested checkpoint that does
+                // not exist must fail loudly. Silently running on initialized
+                // weights produces plausible-looking but meaningless scores.
+                std::cerr << COLOR_RED << "Model file not found: " << config_.model_path
+                          << COLOR_RESET << std::endl;
+                failed_ = true;
+                if (config_.plain_mode)
+                    std::cout << "ERROR: model file not found\n<<READY>>\n" << std::flush;
+                return;
             }
         }
     } else if (use_gutr) {
@@ -1602,6 +1878,12 @@ void UzaLEATCore::chat() {
             if (path.empty()) path = config_.model_path.empty() ? "autosave.uleat" : config_.model_path;
             std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "Autosave target: " << path << "\n";
         }
+        if (use_so && config_.irtl_mode) {
+            std::string path = config_.autosave_path;
+            if (path.empty()) path = config_.model_path.empty() ? "autosave.uleat" : config_.model_path;
+            std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "IRTL on: online learning each turn, save every "
+                      << config_.irtl_save_every << " turns + on exit -> " << path << "\n";
+        }
 
         std::cout << COLOR_BOLD << COLOR_CYAN << "Chat mode. Type 'quit' to exit.\n" << COLOR_RESET;
     } else {
@@ -1617,11 +1899,22 @@ void UzaLEATCore::chat() {
         memory_turns = n > 0 ? static_cast<size_t>(n) : 0;
     }
     std::vector<std::pair<std::string, std::string>> history;
+    // IRTL (learn-while-using): effective online rate + save bookkeeping.
+    const float irtl_lr = config_.irtl_mode
+        ? (config_.lr_set ? config_.learning_rate : 0.005f) *
+              (config_.observe_scale_set ? config_.observe_scale : 1.0f)
+        : config_.learning_rate * config_.observe_scale;
+    const std::string irtl_path = !config_.autosave_path.empty()
+        ? config_.autosave_path
+        : (config_.model_path.empty() ? std::string("autosave.uleat") : config_.model_path);
+    int irtl_since_save = 0;
+    bool irtl_dirty = false;
     const std::string eos_marker = "\xe2\x9f\xa6" "EOS" "\xe2\x9f\xa7";
 
     std::string prompt;
 
     while (true) {
+        if (interrupted_) break;
         if (!config_.plain_mode)
             std::cout << COLOR_BOLD << COLOR_YELLOW << "> " << COLOR_RESET;
         if (!std::getline(std::cin, prompt)) break;
@@ -1638,14 +1931,23 @@ void UzaLEATCore::chat() {
             full_prompt = with_ctx;
         }
 
-        auto inp = tokenizer_.encode(full_prompt);
+        // A turn ending in the native structural lookup marker is routed by
+        // SLESA policy to that cue only. Natural-language wording before the
+        // cue is not part of the FLETTOHM sparse key, so including it would
+        // shift the phrase hashes away from the key used at write time.
+        std::string lookup_suffix, lookup_key;
+        const bool structural_lookup =
+            parse_structural_lookup(full_prompt, lookup_suffix, lookup_key);
+        const std::string& gen_text = structural_lookup ? lookup_suffix : full_prompt;
+
+        auto inp = tokenizer_.encode(gen_text);
         if (inp.empty()) {
             if (config_.plain_mode) std::cout << "<<READY>>\n" << std::flush;
             continue;
         }
-
         std::vector<int> gen(config_.max_tokens_sample);
         int len;
+        const auto gen_t0 = std::chrono::steady_clock::now();
 
         if (use_so)
             len = model_so_.generate(inp.data(), static_cast<int>(inp.size()), gen.data(), config_.max_tokens_sample,
@@ -1653,10 +1955,27 @@ void UzaLEATCore::chat() {
         else
             len = program_.generate(inp, gen, config_.max_tokens_sample, config_.temperature, config_.top_p);
 
+        if (std::getenv("WANDER_DEBUG_TIMING")) {
+            double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - gen_t0).count();
+            std::fprintf(stderr, "[timing] prompt_tokens=%zu gen_tokens=%d total_ms=%.1f per_tok_ms=%.1f\n",
+                         inp.size(), len, ms,
+                         len > 0 ? ms / double(len) : 0.0);
+        }
+
         if (len < 0) len = 0;
         if (len > static_cast<int>(gen.size())) len = static_cast<int>(gen.size());
 
-        std::string decoded = tokenizer_.decode(std::vector<int>(gen.begin(), gen.begin() + len));
+        // The plugin stops on EOS, but EOS has a visible token string. Decode
+        // only up to that token so the plain line protocol exposes the answer,
+        // not the control marker.
+        size_t visible = 0;
+        while (visible < static_cast<size_t>(len) &&
+               gen[visible] != config_.f3_eos) {
+            ++visible;
+        }
+        std::string decoded = tokenizer_.decode(
+            std::vector<int>(gen.begin(), gen.begin() + visible));
 
         if (memory_turns > 0) {
             std::string reply = decoded;
@@ -1676,7 +1995,17 @@ void UzaLEATCore::chat() {
             std::cout << COLOR_GREEN << decoded << COLOR_RESET << std::endl;
         }
 
-        if (use_so && model_so_.observe && len > 0) {
+        const bool observe_enabled = config_.irtl_mode || []() {
+            const char* value = std::getenv("WANDER_DISABLE_OBSERVE");
+            return !(value && *value && std::strcmp(value, "0") != 0);
+        }();
+        std::string struct_key, struct_value;
+        const bool structural_turn =
+            use_so && model_so_.observe && observe_enabled &&
+            parse_structural_fact(prompt, struct_key, struct_value);
+
+        if (use_so && model_so_.observe && observe_enabled && len > 0 &&
+            !structural_turn && !structural_lookup) {
             std::vector<int> obs;
             obs.reserve(inp.size() + static_cast<size_t>(len) + 1);
             obs.insert(obs.end(), inp.begin(), inp.end());
@@ -1688,20 +2017,160 @@ void UzaLEATCore::chat() {
             std::vector<int> om(oi.size(), 1);
             ModelMetrics m{};
             model_so_.observe(oi.data(), ot.data(), om.data(), static_cast<int>(oi.size()),
-                              config_.learning_rate * config_.observe_scale, &m);
+                              irtl_lr, &m);
+        }
+
+        // Structural-memory write protocol. A user turn of the form
+        // SM_DEF KEY=value SM_END is stored again as a lookup sequence so the
+        // value is associated with SM_LOOK KEY SM_ENDL. No gradient is used;
+        // this is only a deterministic re-encoding of the user's own fact.
+        if (structural_turn) {
+            if (std::getenv("WANDER_DEBUG_STRUCT"))
+                std::fprintf(stderr, "[struct-write] key=%s value=%s\n",
+                             struct_key.c_str(), struct_value.c_str());
+            std::string canonical =
+                kStructuralDef + " " + struct_key + "=" + struct_value + " " +
+                kStructuralEnd + " " + kStructuralLook + struct_key + kStructuralEndLook;
+            auto prefix = tokenizer_.encode(canonical);
+            auto val = tokenizer_.encode(struct_value);
+            if (!prefix.empty() && !val.empty()) {
+                std::vector<int> seq = prefix;
+                seq.insert(seq.end(), val.begin(), val.end());
+                std::vector<int> oi(seq.begin(), seq.end() - 1);
+                std::vector<int> ot(seq.begin() + 1, seq.end());
+                std::vector<int> om(oi.size(), 1);
+                ModelMetrics m{};
+                model_so_.observe(oi.data(), ot.data(), om.data(),
+                                  static_cast<int>(oi.size()),
+                                  irtl_lr, &m);
+            }
         }
 
         if (use_so && config_.autosave) {
             std::string path = config_.autosave_path;
             if (path.empty()) path = config_.model_path.empty() ? "autosave.uleat" : config_.model_path;
             model_so_.save(path.c_str());
+            irtl_since_save = 0;
         }
+        if (use_so && config_.irtl_mode) {
+            irtl_dirty = true;
+            ++irtl_since_save;
+            if (config_.irtl_save_every > 0 && irtl_since_save >= config_.irtl_save_every) {
+                model_so_.save(irtl_path.c_str());
+                irtl_since_save = 0;
+            }
+        }
+    }
+    if (use_so && config_.irtl_mode && irtl_dirty) {
+        model_so_.save(irtl_path.c_str());
+        if (!config_.plain_mode)
+            std::cout << COLOR_CYAN << "[Core] " << COLOR_RESET << "IRTL: saved on exit -> " << irtl_path << "\n";
+    }
+}
+
+void UzaLEATCore::diagnose() {
+    try {
+        if (!prepare_tokenizer()) return;
+        if (config_.model_so_path.empty()) {
+            std::cerr << "Error: --diag needs --model-so\n";
+            failed_ = true;
+            return;
+        }
+        if (!load_model_so(config_.model_so_path)) {
+            failed_ = true;
+            return;
+        }
+
+        apply_wander_v32_config(model_so_, config_);
+        model_so_.init(config_.hidden_size, config_.num_layers, config_.vocab_size,
+                       config_.context_size, config_.tt_rank, config_.num_experts,
+                       config_.window_size, config_.update_interval);
+        if (!config_.model_path.empty() && std::ifstream(config_.model_path).good())
+            model_so_.load(config_.model_path.c_str());
+
+        if (!model_so_.probe_logits) {
+            std::cerr << "Error: model plugin has no forward diagnostic export\n";
+            failed_ = true;
+            return;
+        }
+
+        StreamingDataset dataset(config_.data_path, config_.shuffle_buffer);
+        ForwardDiag d;
+        std::vector<float> logits(size_t(config_.vocab_size));
+        int records = 0;
+        std::pair<std::string, std::string> ex;
+        while (dataset.next(ex)) {
+            if (config_.diag_limit > 0 && records >= config_.diag_limit) break;
+            ++records;
+
+            auto inp_tok = tokenizer_.encode(ex.first);
+            auto out_tok = tokenizer_.encode(ex.second);
+            if (inp_tok.empty() || out_tok.empty()) continue;
+            std::vector<int> full_tok = inp_tok;
+            full_tok.insert(full_tok.end(), out_tok.begin(), out_tok.end());
+            if (full_tok.size() < 2) continue;
+            size_t seq_len = std::min(full_tok.size() - 1, config_.context_size);
+
+            for (size_t i = 0; i < seq_len; ++i) {
+                if (i + 1 < inp_tok.size()) continue;  // output half only
+                int probe_rc = 0;
+                if (model_so_.probe_logits_prompt) {
+                    int pn = static_cast<int>(std::min<size_t>(
+                        inp_tok.size(), i + 1));
+                    probe_rc = model_so_.probe_logits_prompt(
+                        full_tok.data(), static_cast<int>(i + 1), pn,
+                        logits.data(), static_cast<int>(logits.size()));
+                } else {
+                    probe_rc = model_so_.probe_logits(
+                        full_tok.data(), static_cast<int>(i + 1),
+                        logits.data(), static_cast<int>(logits.size()));
+                }
+                if (probe_rc > 0) {
+                    accumulate_forward_diag(logits.data(),
+                                            static_cast<int>(logits.size()),
+                                            full_tok[i + 1], config_.f3_eos, d);
+                }
+            }
+        }
+
+        std::cout << "=== forward-only diagnostic ===\n"
+                  << "records=" << records
+                  << " token_probes=" << d.n << "\n";
+        if (d.n > 0) {
+            const double n = double(d.n);
+            std::cout << std::fixed << std::setprecision(6)
+                      << "top1=" << double(d.top1) / n << "\n"
+                      << "top5=" << double(d.top5) / n << "\n"
+                      << "top10=" << double(d.top10) / n << "\n"
+                      << "mrr=" << d.reciprocal_rank_sum / n << "\n"
+                      << "mean_rank=" << std::setprecision(1)
+                      << d.rank_sum / n << "\n"
+                      << std::setprecision(6)
+                      << "mean_best_logit=" << d.best_score_sum / n << "\n"
+                      << "mean_target_logit=" << d.target_score_sum / n << "\n"
+                      << "mean_top1_margin="
+                      << (d.best_score_sum - d.target_score_sum) / n << "\n"
+                      << "logit_rms=" << std::sqrt(d.square_sum / n) << "\n"
+                      << "min_logit=" << d.min_logit << "\n"
+                      << "max_logit=" << d.max_logit << "\n"
+                      << "nan_count=" << d.nan_count
+                      << " inf_count=" << d.inf_count << "\n"
+                      << "raw_nll_uncalibrated=" << d.nll_sum / n << "\n";
+        }
+        std::cout << "Rank metrics are the honest diagnostic; raw_nll is "
+                     "uncalibrated because no softmax temperature or gradient "
+                     "is learned. No gradient was computed or applied.\n";
+    } catch (const std::exception& e) {
+        std::cerr << "[Core] diagnostic failed: " << e.what() << "\n";
+        failed_ = true;
     }
 }
 
 int UzaLEATCore::run() {
-    if (config_.train_mode) train();
+    if (config_.diag_mode) diagnose();
+    else if (config_.train_mode) train();
     else if (config_.chat_mode) chat();
+    else if (config_.serve_mode) return serve();
     else return 1;
 
     return failed_ ? 1 : 0;

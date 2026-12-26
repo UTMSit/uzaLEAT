@@ -1,0 +1,92 @@
+#version 450
+
+// Closed-form inverse of G + lambda I by Gauss-Jordan elimination.
+// One workgroup; thread j owns column j of every row. Each elimination column
+// is barrier-synchronised so the normalised pivot row is visible to all rows.
+// Supports d up to 1024 (the device workgroup limit). Only correlation moments
+// are used; no error vector is formed.
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer GBuf { float amat[]; };
+layout(set = 0, binding = 1) buffer InvBuf { float inv[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint lambda_bits;
+    uint scale_bits;
+} pc;
+
+shared float prow[1024];
+shared float pinv[1024];
+shared uint s_pivot;
+shared uint s_skip;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint d = pc.dim;
+    float lam = uintBitsToFloat(pc.lambda_bits);
+    float scale = uintBitsToFloat(pc.scale_bits);
+
+    // Regularise and initialise the identity, one row per thread.
+    for (uint r = tid; r < d; r += 1024u) {
+        for (uint j = 0u; j < d; ++j) {
+            uint i = r * d + j;
+            amat[i] = amat[i] * scale + ((r == j) ? lam : 0.0f);
+            inv[i] = (r == j) ? 1.0f : 0.0f;
+        }
+    }
+
+    for (uint col = 0u; col < d; ++col) {
+        barrier();
+        // Pivot selection: partial pivoting on the current column.
+        if (tid == 0u) {
+            uint pivot = col;
+            float best = abs(amat[col * d + col]);
+            for (uint r = col + 1u; r < d; ++r) {
+                float v = abs(amat[r * d + col]);
+                if (v > best) { best = v; pivot = r; }
+            }
+            s_pivot = pivot;
+            s_skip = best < 1e-12 ? 1u : 0u;
+        }
+        barrier();
+        if (s_skip != 0u) continue;
+        uint pivot = s_pivot;
+        if (pivot != col && tid == 0u) {
+            for (uint j = 0u; j < d; ++j) {
+                float t = amat[col * d + j];
+                amat[col * d + j] = amat[pivot * d + j];
+                amat[pivot * d + j] = t;
+                t = inv[col * d + j];
+                inv[col * d + j] = inv[pivot * d + j];
+                inv[pivot * d + j] = t;
+            }
+        }
+        barrier();
+        // Normalise the pivot row into shared memory.
+        if (tid < d) {
+            float pv = amat[col * d + col];
+            prow[tid] = amat[col * d + tid] / pv;
+            pinv[tid] = inv[col * d + tid] / pv;
+        }
+        barrier();
+        // Eliminate the pivot column from every other row.
+        for (uint r = tid; r < d; r += 1024u) {
+            if (r == col) continue;
+            float f = amat[r * d + col];
+            if (f == 0.0f) continue;
+            for (uint j = 0u; j < d; ++j) {
+                amat[r * d + j] -= f * prow[j];
+                inv[r * d + j] -= f * pinv[j];
+            }
+        }
+        barrier();
+        // Write the normalised pivot row back.
+        if (tid < d) {
+            amat[col * d + tid] = prow[tid];
+            inv[col * d + tid] = pinv[tid];
+        }
+    }
+    barrier();
+}

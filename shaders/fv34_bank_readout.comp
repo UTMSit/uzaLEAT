@@ -1,0 +1,47 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float vhat[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint key_dim2;
+    uint dim;
+    uint vocab;
+} pc;
+
+const float FIXED_SCALE = 1048576.0;
+
+uint mixhash(uint x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    uint n = pc.ctx_len;
+    if (n == 0u) { vhat[d] = 0.0; return; }
+
+    int raw = inp[n - 1u];
+    if (raw < 0) { vhat[d] = 0.0; return; }
+    uint ctid = uint(raw);
+    if (ctid >= pc.vocab) { vhat[d] = 0.0; return; }
+    uint p1 = n > 1u && inp[n - 2u] >= 0 ? uint(inp[n - 2u]) : 0u;
+    if (p1 >= pc.vocab) p1 = 0u;
+
+    uint halfk = max(1u, pc.key_dim2 / 2u);
+    uint s0 = mixhash(ctid * 0x9E3779B9u + p1 * 0x85EBCA6Bu + 0xB5297A4Du) % halfk;
+    uint s1 = halfk + mixhash(ctid * 0x9E3779B9u + 0x68E31DA4u) % halfk;
+
+    float a = float(mem_bits[s0 * pc.dim + d]) / FIXED_SCALE;
+    float b = float(mem_bits[s1 * pc.dim + d]) / FIXED_SCALE;
+    vhat[d] = a + 0.5f * b;
+}

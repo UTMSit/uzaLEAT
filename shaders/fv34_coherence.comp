@@ -1,0 +1,36 @@
+#version 450
+
+// Coherence weighting for addressed matches. One thread per query n-gram.
+// Each match's gate is scaled by how many other query n-grams matched nearby:
+// question phrases that co-occur in one passage region indicate that region
+// is what the question is about, while isolated matches are likely
+// boilerplate. Uses positions and gates only; no target, error or gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer BestBuf { uint best_pos[]; };
+layout(set = 0, binding = 1) buffer GateBuf { float gate[]; };
+
+layout(push_constant) uniform Params {
+    uint query_len;
+    uint ctx_len;
+    uint scale_bits;  // decay length in tokens (float bits); 0 = off
+} pc;
+
+void main() {
+    uint qi = gl_GlobalInvocationID.x;
+    if (qi >= pc.query_len) return;
+    uint p = best_pos[qi];
+    if (p == 0xFFFFFFFFu || p >= pc.ctx_len) return;
+    float scale = uintBitsToFloat(pc.scale_bits);
+    if (scale <= 0.0) return;
+    float acc = 0.0;
+    for (uint qj = 0u; qj < pc.query_len; ++qj) {
+        uint q = best_pos[qj];
+        if (q == 0xFFFFFFFFu || q >= pc.ctx_len) continue;
+        float dist = float(p > q ? p - q : q - p);
+        acc += exp(-dist / scale);
+    }
+    // Uniform when isolated (acc == 1), boosted only inside a cluster.
+    gate[qi] *= 1.0 + acc;
+}

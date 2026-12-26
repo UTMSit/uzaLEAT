@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer StateBuf { float state[]; };
+layout(set = 0, binding = 1) buffer MBuf { float mmat[]; };
+layout(set = 0, binding = 2) buffer YBuf { float y[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint copy_bits;  // alpha: y = M s + alpha * s (identity/copy channel)
+} pc;
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.dim) return;
+    float sum = 0.0;
+    for (uint a = 0u; a < pc.dim; ++a)
+        sum += mmat[b * pc.dim + a] * state[a];
+    // Copy channel: keeps the retrieved tokens themselves in the output, so
+    // content present in the state is not lost through the next-token map.
+    sum += uintBitsToFloat(pc.copy_bits) * state[b];
+    y[b] = sum;
+}

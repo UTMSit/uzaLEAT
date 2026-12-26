@@ -1,0 +1,51 @@
+#version 450
+
+// Sequential entity-role binding readout (default off,
+// WANDER_SEQBIND_READOUT=1). For each token t the score is the MEAN over
+// addressed query positions p_j of <out[t], emb[inp[p_j+1+shift]]>, where
+// shift is the number of option tokens already scored. As option scoring
+// advances, the aligned continuation token advances in lockstep along each
+// matched passage span, so the option must match the span's continuation
+// SEQUENCE in order (subject -> role -> continuation), not a bag of span
+// tokens and not a per-token max over spans. Correlation only: exact token
+// identity and dot products, no target, no gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 2) buffer OutBuf { float out_emb[]; };
+layout(set = 0, binding = 3) buffer BestBuf { uint best_pos[]; };
+layout(set = 0, binding = 4) buffer LogitBuf { float logits[]; };
+
+layout(push_constant) uniform Params {
+    uint vocab;
+    uint dim;
+    uint ctx_len;
+    uint query_len;
+    uint shift;  // option tokens already scored (alignment offset)
+} pc;
+
+void main() {
+    uint t = gl_GlobalInvocationID.x;
+    if (t >= pc.vocab) return;
+    uint obase = t * pc.dim;
+    float sum = 0.0;
+    uint cnt = 0u;
+    for (uint qi = 0u; qi < pc.query_len; ++qi) {
+        uint p = best_pos[qi];
+        if (p == 0xFFFFFFFFu) continue;
+        uint idx = p + 1u + pc.shift;
+        if (idx >= pc.ctx_len) continue;
+        int raw = inp[idx];
+        uint tok = raw < 0 ? 0u : uint(raw);
+        if (tok >= pc.vocab) continue;
+        uint ebase = tok * pc.dim;
+        float dot = 0.0;
+        for (uint d = 0u; d < pc.dim; ++d)
+            dot += out_emb[obase + d] * emb[ebase + d];
+        sum += dot;
+        ++cnt;
+    }
+    logits[t] = cnt == 0u ? 0.0 : sum / float(cnt);
+}

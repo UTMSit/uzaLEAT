@@ -1,0 +1,22 @@
+#version 450
+
+// Exact n-gram posterior store initialisation. Only clears Hebbian counters;
+// no gradient, error vector, or target-minus-prediction term is involved.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer K1Buf { uint k1[]; };
+layout(set = 0, binding = 1) buffer K2Buf { uint k2[]; };
+layout(set = 0, binding = 2) buffer CBuf { uint cnt[]; };
+layout(set = 0, binding = 3) buffer TBuf { uint tot[]; };
+
+layout(push_constant) uniform Params { uint n; } pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    k1[i] = 0xFFFFFFFFu;
+    k2[i] = 0xFFFFFFFFu;
+    cnt[i] = 0u;
+    tot[i] = 0u;
+}

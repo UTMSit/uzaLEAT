@@ -1,0 +1,36 @@
+#version 450
+
+// Eliminate column c from every row r != c using the normalized pivot row c:
+//   A[r,:]   -= A[r,c] * A[c,:]
+//   Inv[r,:] -= A[r,c] * Inv[c,:]
+// One workgroup per row; row reads/writes are coalesced.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer ABuf { float amat[]; };
+layout(set = 0, binding = 1) buffer InvBuf { float inv[]; };
+
+layout(push_constant) uniform Params {
+    uint dim;
+    uint c;
+} pc;
+
+shared float s_f;
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint F = pc.dim;
+    uint c = pc.c;
+    uint r = gl_WorkGroupID.x;
+    if (r >= F || r == c) return;
+    if (tid == 0u) s_f = amat[r * F + c];
+    barrier();
+    float f = s_f;
+    if (f == 0.0f) return;
+    uint rb = r * F;
+    uint cb = c * F;
+    for (uint j = tid; j < F; j += 256u) {
+        amat[rb + j] -= f * amat[cb + j];
+        inv[rb + j] -= f * inv[cb + j];
+    }
+}

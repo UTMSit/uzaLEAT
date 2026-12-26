@@ -1,0 +1,139 @@
+#version 450
+
+// Cortex query-conditioned state. fv34_query_weights marks context positions
+// whose local suffix matches the caller's query (question + option for MCQ).
+// This state is the weighted mean of the input embeddings at those positions.
+// Weights come from input overlap and write counts only: no target, no error
+// vector, no gradient.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer InBuf { int inp[]; };
+layout(set = 0, binding = 1) buffer WeightBuf { float weights[]; };
+layout(set = 0, binding = 2) buffer EmbBuf { float emb[]; };
+layout(set = 0, binding = 3) buffer OutBuf { float y[]; };
+layout(set = 0, binding = 4) buffer BestBuf { uint best_pos[]; };
+layout(set = 0, binding = 5) buffer MemBuf { int mem_bits[]; };
+layout(set = 0, binding = 6) buffer SlotBuf { uint ctx_slot[]; };
+layout(set = 0, binding = 7) buffer GateBuf { float gate[]; };
+
+layout(push_constant) uniform Params {
+    uint ctx_len;
+    uint dim;
+    uint vocab;
+    uint sharpen_bits;  // gamma: w^gamma, 1 = unchanged
+    uint rel_bits;      // keep w >= rel*max(w); 0 = keep all
+    uint query_len;
+    uint address;       // 1 = one addressed position per query n-gram
+    uint rows;          // 1 = read fast-weight rows (dim must match), not emb
+    uint gate_mode;     // 1 = weight each addressed n-gram by its IDF gate
+    uint pos_scale_bits; // >0: decay addressed weight with distance from anchor
+    uint anchor;        // distance origin; 0 = ctx_len
+    uint band;          // >0: keep addressed matches within band of the strongest
+    uint relpos_bits;   // >0: per-dim relative-position phase (base as float)
+} pc;
+
+void main() {
+    uint d = gl_GlobalInvocationID.x;
+    if (d >= pc.dim) return;
+    if (pc.address != 0u) {
+        // Sparse addressing: each query n-gram contributes its own matched
+        // position, so the state is not an average over hundreds of matches.
+        float asum = 0.0;
+        float acnt = 0.0;
+        float pscale = uintBitsToFloat(pc.pos_scale_bits);
+        uint anchor = pc.anchor != 0u ? pc.anchor : pc.ctx_len;
+        // Strongest addressed match (for the locality band): gate-weighted.
+        uint bestp = 0xFFFFFFFFu;
+        float bestw = 0.0;
+        if (pc.band > 0u) {
+            for (uint qi = 0u; qi < pc.query_len; ++qi) {
+                uint p = best_pos[qi];
+                if (p == 0xFFFFFFFFu || p >= pc.ctx_len) continue;
+                float gw = pc.gate_mode != 0u ? gate[qi] : 1.0;
+                if (gw > bestw) { bestw = gw; bestp = p; }
+            }
+        }
+        for (uint qi = 0u; qi < pc.query_len; ++qi) {
+            uint p = best_pos[qi];
+            if (p == 0xFFFFFFFFu || p >= pc.ctx_len) continue;
+            float gw = pc.gate_mode != 0u ? gate[qi] : 1.0;
+            if (gw <= 0.0f) continue;
+            if (pscale > 0.0f) {
+                // Distance prior from the anchor (question region start, or
+                // the context end): matches near the question weigh more than
+                // distant ones, so the state is order-sensitive instead of a
+                // bag over matched n-grams.
+                float dist = float(anchor > p ? anchor - p : p - anchor);
+                gw *= exp(-dist / pscale);
+                if (gw <= 0.0f) continue;
+            }
+            if (pc.band > 0u && bestp != 0xFFFFFFFFu) {
+                // Two-sided locality band: keep only matches around the
+                // strongest one, smoothly weighted.
+                float dd = float(p > bestp ? p - bestp : bestp - p);
+                if (dd > float(pc.band)) continue;
+                gw *= 1.0 / (1.0 + dd);
+            }
+            float relm = 1.0;
+            float rbase = uintBitsToFloat(pc.relpos_bits);
+            if (rbase > 0.0f) {
+                // Relative-position key: the offset between the query n-gram
+                // match and the anchor is encoded per state dimension with
+                // RoPE-style frequencies. Contributions at different offsets
+                // land in different coordinates, so the state is no longer a
+                // bag over matched n-grams. Mapped to [0,1] to keep the
+                // weighted mean well defined.
+                float off = float(anchor > p ? anchor - p : 0u);
+                float th = off * pow(rbase, -2.0 * float(d) / float(pc.dim));
+                relm = 0.5 + 0.5 * cos(th);
+                gw *= relm;
+                if (gw <= 0.0f) continue;
+            }
+            if (pc.rows != 0u) {
+                // Same row space as the write path: the stored association at
+                // the addressed position, including self-associations. The
+                // address pass already computed this key, so no full-context
+                // scan is needed.
+                uint slot = ctx_slot[qi];
+                asum += gw * float(mem_bits[slot * pc.dim + d]) / 1048576.0;
+            } else {
+                int raw = inp[p];
+                uint t = raw < 0 ? 0u : uint(raw);
+                if (t >= pc.vocab) continue;
+                asum += gw * emb[t * pc.dim + d];
+            }
+            acnt += gw;
+        }
+        y[d] = asum / max(acnt, 1.0);
+        return;
+    }
+    float gamma = uintBitsToFloat(pc.sharpen_bits);
+    if (gamma <= 0.0f) gamma = 1.0f;
+    float rel = uintBitsToFloat(pc.rel_bits);
+    float wmax = 0.0;
+    if (rel > 0.0f) {
+        for (uint p = 0u; p < pc.ctx_len; ++p)
+            wmax = max(wmax, weights[p]);
+    }
+    float sum = 0.0;
+    float norm = 0.0;
+    for (uint p = 0u; p < pc.ctx_len; ++p) {
+        float w = weights[p];
+        if (w <= 0.0f) continue;
+        // Relative top-k gate: positions far below the strongest match are
+        // dropped instead of being averaged in, so one supporting position is
+        // not diluted by hundreds of weak ones.
+        if (rel > 0.0f && w < rel * wmax) continue;
+        if (gamma != 1.0f) w = pow(w, gamma);
+        int raw = inp[p];
+        uint t = raw < 0 ? 0u : uint(raw);
+        if (t >= pc.vocab) t = 0u;
+        sum += w * emb[t * pc.dim + d];
+        norm += w;
+    }
+    // Weighted mean, matching cx_state's normalisation. The solved map M was
+    // trained on mean states; dividing by sqrt(sum w^2) instead made the
+    // inference state orders of magnitude larger than anything M ever saw.
+    y[d] = sum / max(norm, 1e-12);
+}
